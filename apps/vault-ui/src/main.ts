@@ -1,0 +1,686 @@
+import './polyfills.js'
+import './styles.css'
+import {
+  VAULT_CHANNEL,
+  VAULT_PROTOCOL_VERSION,
+  isVaultRequestEnvelope,
+  type BroadcastOperationsParams,
+  type BroadcastOperationsResult,
+  type LoginParams,
+  type LoginResult,
+  type SignChallengeParams,
+  type SignChallengeResult,
+  type SignupParams,
+  type SignupResult,
+  type VaultRequestEnvelope,
+  type VaultResponseEnvelope
+} from '@hive-passkey-vault/client'
+import {
+  authenticateWithPrf,
+  deriveHiveKeyBundle,
+  fromBase64Url,
+  generateMasterPassword,
+  loadLocalFallbackActiveSecret,
+  loadLocalFallbackPostingSecrets,
+  normalizeHiveUsername,
+  publicKeyFromWif,
+  registerPasskeyWithPrf,
+  saveLocalFallbackFromMasterPassword,
+  sealVaultWithPrf,
+  signAndBroadcastOperations,
+  signChallengeWithWif,
+  unsealActiveSecret,
+  unsealPostingSecrets
+} from '@hive-passkey-vault/core'
+import { isAllowedParentOrigin, loadVaultConfig } from './config.js'
+import { VaultSessionManager } from './session.js'
+import { createVaultStorage } from './storage.js'
+
+const config = loadVaultConfig()
+const storage = createVaultStorage(config.vaultApiUrl)
+const sessions = new VaultSessionManager(config.sessionIdleMs)
+const root = document.getElementById('app')!
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  props: { className?: string; text?: string } = {},
+  children: Array<HTMLElement | string> = []
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag)
+  if (props.className) node.className = props.className
+  if (props.text !== undefined) node.textContent = props.text
+  for (const child of children) {
+    node.append(typeof child === 'string' ? document.createTextNode(child) : child)
+  }
+  return node
+}
+
+function renderShell(content: HTMLElement): void {
+  const active = sessions.get()
+  const header = el('header', { className: 'vault-head' }, [
+    el('h1', { className: 'vault-title', text: config.appName }),
+    el('span', {
+      className: `badge ${active ? 'ok' : ''}`,
+      text: active ? `@${active.username}` : 'Locked'
+    })
+  ])
+
+  const meta = el('div', { className: 'btn-row' }, [
+    el('span', { className: 'badge', text: `Origin: ${window.location.host}` }),
+    el('span', {
+      className: `badge ${config.allowActiveSigning ? 'warn' : 'ok'}`,
+      text: config.allowActiveSigning ? 'Active signing: Prompt per tx' : 'Posting-only mode'
+    }),
+    el('span', {
+      className: 'badge',
+      text: config.vaultApiUrl ? 'Storage: Vault API' : 'Storage: Local demo'
+    })
+  ])
+
+  root.replaceChildren(el('main', { className: 'vault-shell' }, [header, meta, content]))
+}
+
+function renderIdleScreen(statusMsg?: string): void {
+  const active = sessions.get()
+  const card = el('section', { className: 'card' })
+  card.append(
+    el('div', { className: 'label', text: 'Isolated Passkey Vault' }),
+    el('p', {
+      className: 'muted',
+      text: active
+        ? `Unlocked for @${active.username} (posting key in memory only; active key stays locked).`
+        : 'Ready to handle passkey signup, login, and Hive transaction signing for allowed apps.'
+    })
+  )
+
+  if (statusMsg) {
+    card.append(el('div', { className: 'alert', text: statusMsg }))
+  }
+
+  const actions = el('div', { className: 'btn-row' })
+  const signupBtn = el('button', { className: 'btn primary', text: 'Create Passkey Vault' })
+  signupBtn.onclick = () => {
+    void runSignupFlow({})
+      .then(res => renderIdleScreen(`Created vault for @${res.username} (${res.usedPrf ? 'PRF' : 'local fallback'}).`))
+      .catch(err => renderIdleScreen(`Signup cancelled/failed: ${err instanceof Error ? err.message : String(err)}`))
+  }
+
+  const loginBtn = el('button', { className: 'btn', text: 'Unlock with Passkey' })
+  loginBtn.onclick = () => {
+    void runLoginFlow({})
+      .then(res => renderIdleScreen(`Unlocked @${res.username} (${res.usedPrf ? 'PRF' : 'local fallback'}).`))
+      .catch(err => renderIdleScreen(`Login failed: ${err instanceof Error ? err.message : String(err)}`))
+  }
+
+  actions.append(signupBtn, loginBtn)
+
+  if (active) {
+    const lockBtn = el('button', { className: 'btn danger', text: 'Lock Session' })
+    lockBtn.onclick = () => {
+      sessions.clear()
+      renderIdleScreen('Session locked and posting key cleared from RAM.')
+    }
+    actions.append(lockBtn)
+  }
+
+  card.append(actions)
+  renderShell(card)
+}
+
+function runSignupFlow(params: SignupParams): Promise<SignupResult> {
+  return new Promise((resolve, reject) => {
+    const card = el('section', { className: 'card' })
+    const userInput = el('input', { className: 'input' })
+    userInput.placeholder = 'Hive username (e.g. commander-one)'
+    userInput.value = params.username ?? ''
+
+    const errorBox = el('div', { className: 'alert error' })
+    errorBox.style.display = 'none'
+
+    const nextBtn = el('button', { className: 'btn primary', text: 'Generate Keys & Backup Phrase' })
+    const cancelBtn = el('button', { className: 'btn', text: 'Cancel' })
+
+    cancelBtn.onclick = () => {
+      renderIdleScreen()
+      reject(new Error('User cancelled signup.'))
+    }
+
+    nextBtn.onclick = () => {
+      errorBox.style.display = 'none'
+      try {
+        const username = normalizeHiveUsername(userInput.value)
+        const masterPassword = generateMasterPassword()
+        const bundle = deriveHiveKeyBundle(username, masterPassword)
+        renderBackupConfirmation(bundle, resolve, reject)
+      } catch (err) {
+        errorBox.textContent = err instanceof Error ? err.message : String(err)
+        errorBox.style.display = 'block'
+      }
+    }
+
+    card.append(
+      el('div', { className: 'label', text: 'Step 1 of 2 · Choose Username' }),
+      el('p', {
+        className: 'muted',
+        text: 'Keys are generated strictly inside this isolated vault. The server never sees your private keys or master password.'
+      }),
+      userInput,
+      errorBox,
+      el('div', { className: 'btn-row' }, [nextBtn, cancelBtn])
+    )
+    renderShell(card)
+  })
+}
+
+function renderBackupConfirmation(
+  bundle: ReturnType<typeof deriveHiveKeyBundle>,
+  resolve: (result: SignupResult) => void,
+  reject: (err: Error) => void
+): void {
+  // Require the user to confirm 2 character positions from the generated master password.
+  const idxA = 6
+  const idxB = 22
+  const expectedA = bundle.masterPassword[idxA - 1]
+  const expectedB = bundle.masterPassword[idxB - 1]
+
+  const card = el('section', { className: 'card' })
+  const checkInput = el('input', { className: 'input' })
+  checkInput.placeholder = `Type character #${idxA} and #${idxB} (2 chars, case-sensitive)`
+
+  const errorBox = el('div', { className: 'alert error' })
+  errorBox.style.display = 'none'
+
+  const copyBtn = el('button', { className: 'btn', text: 'Copy Backup Phrase' })
+  copyBtn.onclick = () => {
+    void navigator.clipboard.writeText(bundle.masterPassword)
+    copyBtn.textContent = 'Copied!'
+  }
+
+  const enrollBtn = el('button', { className: 'btn primary', text: 'Save Passkey & Seal Vault' })
+  const cancelBtn = el('button', { className: 'btn', text: 'Cancel' })
+
+  cancelBtn.onclick = () => {
+    renderIdleScreen()
+    reject(new Error('User cancelled backup confirmation.'))
+  }
+
+  enrollBtn.onclick = async () => {
+    errorBox.style.display = 'none'
+    if (checkInput.value.trim() !== `${expectedA}${expectedB}`) {
+      errorBox.textContent = `Please confirm characters #${idxA} and #${idxB} of your backup phrase first.`
+      errorBox.style.display = 'block'
+      return
+    }
+
+    enrollBtn.disabled = true
+    enrollBtn.textContent = 'Waiting for passkey...'
+
+    try {
+      const reg = await registerPasskeyWithPrf({
+        username: bundle.username,
+        rpName: config.appName
+      })
+
+      let prfOutput = reg.prfOutput
+      if (!prfOutput && reg.prfEnabledAtCreate !== false) {
+        // Immediate fallback get() for authenticators that only return PRF on assertion.
+        const assertion = await authenticateWithPrf({
+          prfSalt: reg.prfSalt,
+          credentialId: reg.credentialId
+        })
+        prfOutput = assertion.prfOutput
+      }
+
+      if (prfOutput) {
+        const record = await sealVaultWithPrf({
+          username: bundle.username,
+          postingWif: bundle.privateKeys.posting,
+          memoWif: bundle.privateKeys.memo,
+          activeWif: bundle.privateKeys.active,
+          credentialId: reg.credentialId,
+          prfSalt: reg.prfSalt,
+          prfOutput,
+          transports: reg.transports
+        })
+        await storage.saveRecord(record)
+
+        sessions.set({
+          username: bundle.username,
+          postingPublicKey: bundle.publicKeys.posting,
+          postingSecrets: {
+            postingWif: bundle.privateKeys.posting,
+            memoWif: bundle.privateKeys.memo
+          },
+          credentialId: reg.credentialId,
+          record,
+          usedPrf: true
+        })
+
+        renderIdleScreen(`Vault sealed with passkey PRF for @${bundle.username}.`)
+        resolve({
+          username: bundle.username,
+          publicKeys: bundle.publicKeys,
+          credentialId: reg.credentialId,
+          usedPrf: true
+        })
+      } else {
+        // Non-PRF device: store encrypted locally in IndexedDB only — never upload password blobs to server.
+        await saveLocalFallbackFromMasterPassword({
+          username: bundle.username,
+          masterPassword: bundle.masterPassword,
+          includeActive: config.allowActiveSigning
+        })
+
+        sessions.set({
+          username: bundle.username,
+          postingPublicKey: bundle.publicKeys.posting,
+          postingSecrets: {
+            postingWif: bundle.privateKeys.posting,
+            memoWif: bundle.privateKeys.memo
+          },
+          credentialId: null,
+          record: null,
+          usedPrf: false
+        })
+
+        renderIdleScreen(`Device lacks WebAuthn PRF; keys cached locally in non-extractable IndexedDB for @${bundle.username}.`)
+        resolve({
+          username: bundle.username,
+          publicKeys: bundle.publicKeys,
+          credentialId: reg.credentialId,
+          usedPrf: false
+        })
+      }
+    } catch (err) {
+      enrollBtn.disabled = false
+      enrollBtn.textContent = 'Save Passkey & Seal Vault'
+      errorBox.textContent = err instanceof Error ? err.message : String(err)
+      errorBox.style.display = 'block'
+    }
+  }
+
+  card.append(
+    el('div', { className: 'label', text: `Step 2 of 2 · Save Backup Phrase (@${bundle.username})` }),
+    el('div', {
+      className: 'alert warn',
+      text: 'Write down or save this Hive master password offline. We NEVER store it or your owner key. It works in Hive Keychain and recovers your account if you lose all passkeys.'
+    }),
+    el('div', { className: 'mono-box', text: bundle.masterPassword }),
+    el('div', { className: 'btn-row' }, [copyBtn]),
+    checkInput,
+    errorBox,
+    el('div', { className: 'btn-row' }, [enrollBtn, cancelBtn])
+  )
+  renderShell(card)
+}
+
+function runLoginFlow(params: LoginParams): Promise<LoginResult> {
+  return new Promise((resolve, reject) => {
+    const card = el('section', { className: 'card' })
+    const userInput = el('input', { className: 'input' })
+    userInput.placeholder = 'Hive username'
+    userInput.value = params.username ?? ''
+
+    const errorBox = el('div', { className: 'alert error' })
+    errorBox.style.display = 'none'
+
+    const prfBtn = el('button', { className: 'btn primary', text: 'Unlock with Passkey (PRF)' })
+    const localBtn = el('button', { className: 'btn', text: 'Use Local Fallback / Master Password' })
+    const cancelBtn = el('button', { className: 'btn', text: 'Cancel' })
+
+    cancelBtn.onclick = () => {
+      renderIdleScreen()
+      reject(new Error('User cancelled login.'))
+    }
+
+    prfBtn.onclick = async () => {
+      errorBox.style.display = 'none'
+      prfBtn.disabled = true
+      prfBtn.textContent = 'Waiting for passkey...'
+      try {
+        const username = normalizeHiveUsername(userInput.value)
+        const record = await storage.getByUsername(username)
+        if (!record || !record.prfSlots.length) {
+          throw new Error(`No passkey vault found for @${username}.`)
+        }
+        const primarySlot = record.prfSlots[0]
+        const assertion = await authenticateWithPrf({
+          prfSalt: fromBase64Url(primarySlot.prfSalt),
+          credentialId: primarySlot.credentialId
+        })
+        if (!assertion.prfOutput) {
+          throw new Error('Authenticator returned no PRF output. Use Local Fallback / Master Password instead.')
+        }
+
+        const postingSecrets = await unsealPostingSecrets({
+          record,
+          credentialId: assertion.credentialId,
+          prfOutput: assertion.prfOutput
+        })
+
+        sessions.set({
+          username: record.username,
+          postingPublicKey: record.publicKeys.posting,
+          postingSecrets,
+          credentialId: assertion.credentialId,
+          record,
+          usedPrf: true
+        })
+
+        renderIdleScreen(`Unlocked @${record.username} with passkey PRF.`)
+        resolve({
+          username: record.username,
+          postingPublicKey: record.publicKeys.posting,
+          usedPrf: true
+        })
+      } catch (err) {
+        prfBtn.disabled = false
+        prfBtn.textContent = 'Unlock with Passkey (PRF)'
+        errorBox.textContent = err instanceof Error ? err.message : String(err)
+        errorBox.style.display = 'block'
+      }
+    }
+
+    localBtn.onclick = async () => {
+      errorBox.style.display = 'none'
+      try {
+        const username = normalizeHiveUsername(userInput.value)
+        const cached = await loadLocalFallbackPostingSecrets(username)
+        if (cached) {
+          const postingPub = publicKeyFromWif(cached.postingWif)
+          sessions.set({
+            username,
+            postingPublicKey: postingPub,
+            postingSecrets: cached,
+            credentialId: null,
+            record: null,
+            usedPrf: false
+          })
+          renderIdleScreen(`Unlocked @${username} from local device fallback.`)
+          resolve({ username, postingPublicKey: postingPub, usedPrf: false })
+          return
+        }
+        renderMasterPasswordUnlock(username, resolve, reject)
+      } catch (err) {
+        errorBox.textContent = err instanceof Error ? err.message : String(err)
+        errorBox.style.display = 'block'
+      }
+    }
+
+    card.append(
+      el('div', { className: 'label', text: 'Unlock Hive Passkey Vault' }),
+      el('p', {
+        className: 'muted',
+        text: 'Unlocks your posting key into vault RAM for this session. Your active key remains encrypted until explicitly approved.'
+      }),
+      userInput,
+      errorBox,
+      el('div', { className: 'btn-row' }, [prfBtn, localBtn, cancelBtn])
+    )
+    renderShell(card)
+  })
+}
+
+function renderMasterPasswordUnlock(
+  username: string,
+  resolve: (result: LoginResult) => void,
+  reject: (err: Error) => void
+): void {
+  const card = el('section', { className: 'card' })
+  const pwInput = el('input', { className: 'input' })
+  pwInput.type = 'password'
+  pwInput.placeholder = 'Hive master password (P5...)'
+
+  const errorBox = el('div', { className: 'alert error' })
+  errorBox.style.display = 'none'
+
+  const unlockBtn = el('button', { className: 'btn primary', text: 'Unlock Locally on This Device' })
+  const cancelBtn = el('button', { className: 'btn', text: 'Cancel' })
+
+  cancelBtn.onclick = () => {
+    renderIdleScreen()
+    reject(new Error('User cancelled local fallback unlock.'))
+  }
+
+  unlockBtn.onclick = async () => {
+    errorBox.style.display = 'none'
+    try {
+      const saved = await saveLocalFallbackFromMasterPassword({
+        username,
+        masterPassword: pwInput.value.trim(),
+        includeActive: config.allowActiveSigning
+      })
+      const postingSecrets = await loadLocalFallbackPostingSecrets(username)
+      if (!postingSecrets) throw new Error('Failed to load locally cached keys.')
+
+      sessions.set({
+        username,
+        postingPublicKey: saved.postingPublicKey,
+        postingSecrets,
+        credentialId: null,
+        record: null,
+        usedPrf: false
+      })
+      renderIdleScreen(`Unlocked @${username} via local non-extractable IndexedDB key.`)
+      resolve({
+        username,
+        postingPublicKey: saved.postingPublicKey,
+        usedPrf: false
+      })
+    } catch (err) {
+      errorBox.textContent = err instanceof Error ? err.message : String(err)
+      errorBox.style.display = 'block'
+    }
+  }
+
+  card.append(
+    el('div', { className: 'label', text: `Local Device Fallback (@${username})` }),
+    el('p', {
+      className: 'muted',
+      text: 'Derives keys locally from your master password and caches them under a non-extractable WebCrypto key in this browser only. Nothing is sent to any server.'
+    }),
+    pwInput,
+    errorBox,
+    el('div', { className: 'btn-row' }, [unlockBtn, cancelBtn])
+  )
+  renderShell(card)
+}
+
+function confirmAndSignActiveOp(
+  origin: string,
+  params: BroadcastOperationsParams
+): Promise<BroadcastOperationsResult> {
+  if (!config.allowActiveSigning) {
+    return Promise.reject(
+      new Error('Active-key signing is currently disabled by vault policy (posting-only mode).')
+    )
+  }
+
+  return new Promise((resolve, reject) => {
+    const card = el('section', { className: 'card' })
+    const errorBox = el('div', { className: 'alert error' })
+    errorBox.style.display = 'none'
+
+    const approveBtn = el('button', { className: 'btn primary', text: 'Approve with Passkey (Active Key)' })
+    const rejectBtn = el('button', { className: 'btn danger', text: 'Reject' })
+
+    rejectBtn.onclick = () => {
+      renderIdleScreen('Active transaction rejected.')
+      reject(new Error('User rejected active-key transaction.'))
+    }
+
+    approveBtn.onclick = async () => {
+      errorBox.style.display = 'none'
+      approveBtn.disabled = true
+      approveBtn.textContent = 'Tap passkey to sign...'
+
+      try {
+        const cleanUser = normalizeHiveUsername(params.username)
+        const session = sessions.get()
+        const record = session?.record ?? (await storage.getByUsername(cleanUser))
+
+        let activeWif: string | null = null
+
+        if (record && record.prfSlots.length) {
+          const slot =
+            (session?.credentialId
+              ? record.prfSlots.find(s => s.credentialId === session.credentialId)
+              : undefined) ?? record.prfSlots[0]
+          const assertion = await authenticateWithPrf({
+            prfSalt: fromBase64Url(slot.prfSalt),
+            credentialId: slot.credentialId
+          })
+          if (!assertion.prfOutput) {
+            throw new Error('Passkey did not return PRF output for active-key unwrap.')
+          }
+          const active = await unsealActiveSecret({
+            record,
+            credentialId: assertion.credentialId,
+            prfOutput: assertion.prfOutput
+          })
+          activeWif = active.activeWif
+        } else {
+          const localActive = await loadLocalFallbackActiveSecret(cleanUser)
+          if (!localActive) {
+            throw new Error(`No active key available for @${cleanUser}.`)
+          }
+          activeWif = localActive.activeWif
+        }
+
+        const broadcastRes = await signAndBroadcastOperations({
+          operations: params.operations,
+          wif: activeWif,
+          rpcNodes: config.rpcNodes
+        })
+        // Never keep activeWif in session state.
+        activeWif = null
+
+        renderIdleScreen(`Active tx broadcast: ${broadcastRes.txId}`)
+        resolve(broadcastRes)
+      } catch (err) {
+        approveBtn.disabled = false
+        approveBtn.textContent = 'Approve with Passkey (Active Key)'
+        errorBox.textContent = err instanceof Error ? err.message : String(err)
+        errorBox.style.display = 'block'
+      }
+    }
+
+    card.append(
+      el('div', { className: 'label', text: 'Active Key Approval Required' }),
+      el('div', {
+        className: 'alert warn',
+        text: `${origin} is requesting an ACTIVE-key Hive transaction for @${params.username}. Review carefully before tapping your passkey.`
+      }),
+      ...(params.displaySummary ? [el('p', { text: params.displaySummary })] : []),
+      el('div', { className: 'mono-box', text: JSON.stringify(params.operations, null, 2) }),
+      errorBox,
+      el('div', { className: 'btn-row' }, [approveBtn, rejectBtn])
+    )
+    renderShell(card)
+  })
+}
+
+async function handleRpcRequest(origin: string, req: VaultRequestEnvelope): Promise<unknown> {
+  switch (req.method) {
+    case 'PING':
+      return { ok: true, allowActiveSigning: config.allowActiveSigning }
+    case 'SIGNUP':
+      return runSignupFlow((req.params as SignupParams) ?? {})
+    case 'LOGIN':
+      return runLoginFlow((req.params as LoginParams) ?? {})
+    case 'LOGOUT':
+      sessions.clear()
+      renderIdleScreen('Session locked.')
+      return { ok: true as const }
+    case 'SIGN_CHALLENGE': {
+      const p = req.params as SignChallengeParams
+      let active = sessions.get()
+      if (!active || active.username !== normalizeHiveUsername(p.username)) {
+        await runLoginFlow({ username: p.username })
+        active = sessions.get()
+      }
+      if (!active) throw new Error('Not logged in.')
+      const signature = await signChallengeWithWif(active.postingSecrets.postingWif, p.message)
+      return {
+        username: active.username,
+        signature,
+        postingPublicKey: active.postingPublicKey
+      } satisfies SignChallengeResult
+    }
+    case 'BROADCAST_OPERATIONS': {
+      const p = req.params as BroadcastOperationsParams
+      if (p.authority === 'active') {
+        return confirmAndSignActiveOp(origin, p)
+      }
+      let active = sessions.get()
+      if (!active || active.username !== normalizeHiveUsername(p.username)) {
+        await runLoginFlow({ username: p.username })
+        active = sessions.get()
+      }
+      if (!active) throw new Error('Not logged in.')
+      return signAndBroadcastOperations({
+        operations: p.operations,
+        wif: active.postingSecrets.postingWif,
+        rpcNodes: config.rpcNodes
+      })
+    }
+    default:
+      throw new Error(`Unsupported vault method: ${String(req.method)}`)
+  }
+}
+
+window.addEventListener('message', async event => {
+  if (!isAllowedParentOrigin(event.origin, config)) {
+    return
+  }
+  if (!isVaultRequestEnvelope(event.data)) {
+    return
+  }
+
+  const req = event.data
+  const source = event.source as Window | null
+  if (!source) return
+
+  let response: VaultResponseEnvelope
+  try {
+    const result = await handleRpcRequest(event.origin, req)
+    response = {
+      channel: VAULT_CHANNEL,
+      version: VAULT_PROTOCOL_VERSION,
+      kind: 'response',
+      id: req.id,
+      ok: true,
+      result
+    }
+  } catch (err) {
+    response = {
+      channel: VAULT_CHANNEL,
+      version: VAULT_PROTOCOL_VERSION,
+      kind: 'response',
+      id: req.id,
+      ok: false,
+      error: {
+        code: 'VAULT_ERROR',
+        message: err instanceof Error ? err.message : String(err)
+      }
+    }
+  }
+
+  source.postMessage(response, event.origin)
+})
+
+// Notify opener on boot (only to allowed parent origins).
+if (window.opener) {
+  for (const allowedOrigin of config.allowedOrigins) {
+    try {
+      window.opener.postMessage(
+        { channel: VAULT_CHANNEL, version: VAULT_PROTOCOL_VERSION, kind: 'ready' },
+        allowedOrigin
+      )
+    } catch {
+      // Ignore origins that don't match window.opener
+    }
+  }
+}
+
+renderIdleScreen()
