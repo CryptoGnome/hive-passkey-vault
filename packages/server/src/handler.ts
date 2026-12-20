@@ -12,7 +12,7 @@ export type VaultChallengeAction = 'register' | 'update'
 
 export interface VaultServerOptions {
   store: VaultStore
-  /** Allowed CORS origins (e.g. ['https://vault.terracoregame.com']) */
+  /** Allowed CORS origins (e.g. ['https://vault.yourapp.com']) */
   allowedOrigins?: string[]
   /** Challenge TTL in ms (default: 5 minutes) */
   challengeTtlMs?: number

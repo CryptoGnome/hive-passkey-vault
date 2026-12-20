@@ -21,8 +21,7 @@ export function loadVaultConfig(): VaultUiConfig {
     appName: env.VITE_VAULT_APP_NAME?.trim() || 'Hive Passkey Vault',
     allowedOrigins: parseCsv(env.VITE_ALLOWED_ORIGINS, [
       'http://localhost:5173',
-      'http://127.0.0.1:5173',
-      'https://dev.terracoregame.com'
+      'http://127.0.0.1:5173'
     ]),
     allowActiveSigning: env.VITE_ALLOW_ACTIVE_SIGNING === 'true',
     rpcNodes: parseCsv(env.VITE_HIVE_RPC_NODES, [

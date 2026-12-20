@@ -129,7 +129,7 @@ export class JsonFileVaultStore implements VaultStore {
 
 /**
  * Minimal structural interface matching a MongoDB `Collection<VaultRecord>`
- * so callers (such as terracore-api) can plug in their existing mongodb driver
+ * so callers can plug in their existing mongodb driver
  * without adding mongodb as a dependency of this package.
  */
 export interface MongoCollectionLike {

@@ -18,7 +18,7 @@ import {
 } from './protocol.js'
 
 export interface HivePasskeyVaultClientOptions {
-  /** Full origin or URL of the isolated vault page, e.g. "https://vault.terracoregame.com" */
+  /** Full origin or URL of the isolated vault page, e.g. "https://vault.yourapp.com" */
   vaultUrl: string
   /** Request timeout in milliseconds (default: 120_000 for interactive passkey/confirmation flows) */
   timeoutMs?: number
