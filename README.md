@@ -18,7 +18,8 @@ Non-custodial WebAuthn PRF passkey vault and isolated transaction signer for **H
 |---|---|---|
 | [`packages/core`](packages/core) | WebAuthn PRF + HKDF/AES-256-GCM split envelope, multi-passkey key slots, Hive key derivation & signing, local non-PRF IndexedDB fallback | `hive-tx` |
 | [`packages/client`](packages/client) | Browser `postMessage` popup RPC client for any Hive web app (Vue, React, Svelte, vanilla JS) | **0 (zero)** |
-| [`apps/vault-ui`](apps/vault-ui) | Minimal, framework-free static signing & vault page with strict CSP | `@hive-passkey-vault/core`, `@hive-passkey-vault/client` |
+| [`packages/server`](packages/server) | Authenticated ciphertext Vault API (single-use Hive posting-key challenges, strict schema sanitizer, rate limiter, `InMemory`/`JsonFile`/`Mongo` stores) | `@hive-passkey-vault/core` |
+| [`apps/vault-ui`](apps/vault-ui) | Minimal, framework-free static signing & recovery page with strict CSP | `@hive-passkey-vault/core`, `@hive-passkey-vault/client`, `buffer` |
 
 ## Development
 

@@ -1,7 +1,8 @@
-import type { VaultRecord } from '@hive-passkey-vault/core'
+import { signChallengeWithWif, type VaultRecord } from '@hive-passkey-vault/core'
 
 export interface VaultStorageAdapter {
-  saveRecord(record: VaultRecord): Promise<void>
+  registerRecord(record: VaultRecord, postingWif: string): Promise<void>
+  updateRecord(record: VaultRecord, postingWif: string): Promise<void>
   getByUsername(username: string): Promise<VaultRecord | null>
   getByCredentialId(credentialId: string): Promise<VaultRecord | null>
 }
@@ -9,15 +10,26 @@ export interface VaultStorageAdapter {
 const LOCAL_PREFIX = 'hpv:demo-record:v1:'
 
 /**
- * Local browser demo storage (used only when VITE_VAULT_API_URL is unset during Stage 1 testing).
- * Stores ONLY VaultRecord ciphertext — identical shape to what Stage 2's server API stores.
+ * Local browser demo storage (used only when VITE_VAULT_API_URL is unset during local dev).
+ * Stores ONLY VaultRecord ciphertext — identical shape to @hive-passkey-vault/server.
  */
 class LocalDemoVaultStorage implements VaultStorageAdapter {
-  async saveRecord(record: VaultRecord): Promise<void> {
+  private write(record: VaultRecord): void {
     localStorage.setItem(`${LOCAL_PREFIX}user:${record.username}`, JSON.stringify(record))
     for (const slot of record.prfSlots) {
       localStorage.setItem(`${LOCAL_PREFIX}cred:${slot.credentialId}`, record.username)
     }
+  }
+
+  async registerRecord(record: VaultRecord, _postingWif: string): Promise<void> {
+    if (localStorage.getItem(`${LOCAL_PREFIX}user:${record.username}`)) {
+      throw new Error(`Vault already exists for @${record.username}.`)
+    }
+    this.write(record)
+  }
+
+  async updateRecord(record: VaultRecord, _postingWif: string): Promise<void> {
+    this.write(record)
   }
 
   async getByUsername(username: string): Promise<VaultRecord | null> {
@@ -33,25 +45,63 @@ class LocalDemoVaultStorage implements VaultStorageAdapter {
 }
 
 /**
- * HTTP storage adapter for a self-hosted ciphertext API (Stage 2).
- * Only sends/receives VaultRecord ciphertext and public metadata.
+ * Authenticated HTTP client for @hive-passkey-vault/server.
+ * Fetches a single-use server challenge, signs it with the user's Hive posting key,
+ * and sends ONLY VaultRecord ciphertext + public metadata + signature.
  */
 class HttpVaultStorage implements VaultStorageAdapter {
-  constructor(private readonly baseUrl: string) {}
+  private readonly base: string
 
-  async saveRecord(record: VaultRecord): Promise<void> {
-    const res = await fetch(`${this.baseUrl.replace(/\/$/, '')}/vaults/${encodeURIComponent(record.username)}`, {
-      method: 'PUT',
+  constructor(baseUrl: string) {
+    this.base = baseUrl.replace(/\/$/, '')
+  }
+
+  private async requestChallenge(
+    username: string,
+    action: 'register' | 'update'
+  ): Promise<{ nonce: string; message: string }> {
+    const res = await fetch(`${this.base}/challenges`, {
+      method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(record)
+      body: JSON.stringify({ username, action })
     })
     if (!res.ok) {
-      throw new Error(`Vault API rejected save (${res.status})`)
+      const err = (await res.json().catch(() => ({}))) as { error?: string }
+      throw new Error(err.error || `Challenge request failed (${res.status})`)
+    }
+    return (await res.json()) as { nonce: string; message: string }
+  }
+
+  async registerRecord(record: VaultRecord, postingWif: string): Promise<void> {
+    const challenge = await this.requestChallenge(record.username, 'register')
+    const signature = await signChallengeWithWif(postingWif, challenge.message)
+    const res = await fetch(`${this.base}/vaults`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ record, challengeNonce: challenge.nonce, signature })
+    })
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string }
+      throw new Error(err.error || `Vault registration rejected (${res.status})`)
+    }
+  }
+
+  async updateRecord(record: VaultRecord, postingWif: string): Promise<void> {
+    const challenge = await this.requestChallenge(record.username, 'update')
+    const signature = await signChallengeWithWif(postingWif, challenge.message)
+    const res = await fetch(`${this.base}/vaults/${encodeURIComponent(record.username)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ record, challengeNonce: challenge.nonce, signature })
+    })
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string }
+      throw new Error(err.error || `Vault update rejected (${res.status})`)
     }
   }
 
   async getByUsername(username: string): Promise<VaultRecord | null> {
-    const res = await fetch(`${this.baseUrl.replace(/\/$/, '')}/vaults/${encodeURIComponent(username.toLowerCase())}`)
+    const res = await fetch(`${this.base}/vaults/${encodeURIComponent(username.toLowerCase())}`)
     if (res.status === 404) return null
     if (!res.ok) throw new Error(`Vault API lookup failed (${res.status})`)
     return (await res.json()) as VaultRecord
@@ -59,7 +109,7 @@ class HttpVaultStorage implements VaultStorageAdapter {
 
   async getByCredentialId(credentialId: string): Promise<VaultRecord | null> {
     const res = await fetch(
-      `${this.baseUrl.replace(/\/$/, '')}/vaults/by-credential/${encodeURIComponent(credentialId)}`
+      `${this.base}/vaults/by-credential/${encodeURIComponent(credentialId)}`
     )
     if (res.status === 404) return null
     if (!res.ok) throw new Error(`Vault API credential lookup failed (${res.status})`)

@@ -112,7 +112,14 @@ function renderIdleScreen(statusMsg?: string): void {
       .catch(err => renderIdleScreen(`Login failed: ${err instanceof Error ? err.message : String(err)}`))
   }
 
-  actions.append(signupBtn, loginBtn)
+  const recoverBtn = el('button', { className: 'btn', text: 'Recover / Enroll New Passkey' })
+  recoverBtn.onclick = () => {
+    void runRecoveryFlow()
+      .then(msg => renderIdleScreen(msg))
+      .catch(err => renderIdleScreen(`Recovery cancelled/failed: ${err instanceof Error ? err.message : String(err)}`))
+  }
+
+  actions.append(signupBtn, loginBtn, recoverBtn)
 
   if (active) {
     const lockBtn = el('button', { className: 'btn danger', text: 'Lock Session' })
@@ -242,7 +249,7 @@ function renderBackupConfirmation(
           prfOutput,
           transports: reg.transports
         })
-        await storage.saveRecord(record)
+        await storage.registerRecord(record, bundle.privateKeys.posting)
 
         sessions.set({
           username: bundle.username,
@@ -484,6 +491,128 @@ function renderMasterPasswordUnlock(
     el('div', { className: 'btn-row' }, [unlockBtn, cancelBtn])
   )
   renderShell(card)
+}
+
+function runRecoveryFlow(): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const card = el('section', { className: 'card' })
+    const userInput = el('input', { className: 'input' })
+    userInput.placeholder = 'Hive username'
+
+    const pwInput = el('input', { className: 'input' })
+    pwInput.type = 'password'
+    pwInput.placeholder = 'Hive master password (P5...)'
+
+    const errorBox = el('div', { className: 'alert error' })
+    errorBox.style.display = 'none'
+
+    const enrollBtn = el('button', { className: 'btn primary', text: 'Re-derive Keys & Enroll New Passkey' })
+    const cancelBtn = el('button', { className: 'btn', text: 'Cancel' })
+
+    cancelBtn.onclick = () => {
+      renderIdleScreen()
+      reject(new Error('User cancelled recovery.'))
+    }
+
+    enrollBtn.onclick = async () => {
+      errorBox.style.display = 'none'
+      enrollBtn.disabled = true
+      enrollBtn.textContent = 'Waiting for passkey...'
+      try {
+        const username = normalizeHiveUsername(userInput.value)
+        const bundle = deriveHiveKeyBundle(username, pwInput.value.trim())
+
+        const existing = await storage.getByUsername(username)
+        if (existing && existing.publicKeys.posting !== bundle.publicKeys.posting) {
+          throw new Error('Master password does not match the registered Hive posting key for this account.')
+        }
+
+        const reg = await registerPasskeyWithPrf({
+          username,
+          rpName: config.appName
+        })
+
+        let prfOutput = reg.prfOutput
+        if (!prfOutput && reg.prfEnabledAtCreate !== false) {
+          const assertion = await authenticateWithPrf({
+            prfSalt: reg.prfSalt,
+            credentialId: reg.credentialId
+          })
+          prfOutput = assertion.prfOutput
+        }
+
+        if (!prfOutput) {
+          await saveLocalFallbackFromMasterPassword({
+            username,
+            masterPassword: bundle.masterPassword,
+            includeActive: config.allowActiveSigning
+          })
+          sessions.set({
+            username,
+            postingPublicKey: bundle.publicKeys.posting,
+            postingSecrets: {
+              postingWif: bundle.privateKeys.posting,
+              memoWif: bundle.privateKeys.memo
+            },
+            credentialId: null,
+            record: null,
+            usedPrf: false
+          })
+          resolve(`Recovered @${username} into local non-extractable IndexedDB fallback (no PRF on this device).`)
+          return
+        }
+
+        const freshRecord = await sealVaultWithPrf({
+          username,
+          postingWif: bundle.privateKeys.posting,
+          memoWif: bundle.privateKeys.memo,
+          activeWif: bundle.privateKeys.active,
+          credentialId: reg.credentialId,
+          prfSalt: reg.prfSalt,
+          prfOutput,
+          transports: reg.transports
+        })
+
+        if (existing) {
+          await storage.updateRecord(freshRecord, bundle.privateKeys.posting)
+        } else {
+          await storage.registerRecord(freshRecord, bundle.privateKeys.posting)
+        }
+
+        sessions.set({
+          username,
+          postingPublicKey: bundle.publicKeys.posting,
+          postingSecrets: {
+            postingWif: bundle.privateKeys.posting,
+            memoWif: bundle.privateKeys.memo
+          },
+          credentialId: reg.credentialId,
+          record: freshRecord,
+          usedPrf: true
+        })
+
+        resolve(`Recovered @${username} and enrolled a new PRF passkey.`)
+      } catch (err) {
+        enrollBtn.disabled = false
+        enrollBtn.textContent = 'Re-derive Keys & Enroll New Passkey'
+        errorBox.textContent = err instanceof Error ? err.message : String(err)
+        errorBox.style.display = 'block'
+      }
+    }
+
+    card.append(
+      el('div', { className: 'label', text: 'Recover Vault & Enroll New Passkey' }),
+      el('p', {
+        className: 'muted',
+        text: 'Lost your passkey or switched ecosystems? Enter your Hive master password to re-derive keys locally and seal a fresh passkey. The master password never leaves this page.'
+      }),
+      userInput,
+      pwInput,
+      errorBox,
+      el('div', { className: 'btn-row' }, [enrollBtn, cancelBtn])
+    )
+    renderShell(card)
+  })
 }
 
 function confirmAndSignActiveOp(
