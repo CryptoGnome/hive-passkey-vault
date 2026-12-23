@@ -13,6 +13,7 @@
     "dev:vault": "pnpm --filter @hive-passkey-vault/vault-ui dev",
     "dev:server": "pnpm --filter @hive-passkey-vault/server start",
     "test:e2e": "pnpm -r build && playwright test",
+    "test:live": "pnpm -r build && playwright test -c playwright.live.config.ts",
     "check:consumer": "pnpm -r build && node scripts/consumer-check.mjs",
     "dev:example": "pnpm --filter @hive-passkey-vault/example-basic dev"
   },

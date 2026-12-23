@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { defineConfig, devices } from '@playwright/test'
-import { hiveNodes, ports, urls } from './e2e/env'
+import { creator, hiveNodes, ports, urls } from './e2e/env'
 
 // Use a system Chromium when there is one; otherwise `npx playwright install chromium`.
 const systemChromium = '/usr/bin/chromium'
@@ -15,8 +15,23 @@ const serveBuilt = (cwd: string, name: string, port: number, env: Record<string,
   timeout: 60_000
 })
 
+const serveApp = (port: number, vaultUrl: string) => ({
+  command: 'node server.mjs',
+  cwd: 'examples/basic',
+  env: {
+    PORT: String(port),
+    HIVE_RPC_NODES: hiveNodes,
+    HIVE_CREATOR: creator.name,
+    HIVE_CREATOR_ACTIVE_KEY: creator.activeKey,
+    VITE_VAULT_URL: vaultUrl
+  },
+  url: `http://127.0.0.1:${port}`,
+  reuseExistingServer: false
+})
+
 export default defineConfig({
   testDir: './e2e',
+  testIgnore: 'live.spec.ts', // needs a real Hive node: see playwright.live.config.ts
   outputDir: './test-results',
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
@@ -30,7 +45,7 @@ export default defineConfig({
   webServer: [
     {
       command: 'node e2e/fake-hive.mjs',
-      env: { PORT: String(ports.hive) },
+      env: { PORT: String(ports.hive), CREATOR: creator.name, CREATOR_KEY: creator.activeKey },
       url: `${urls.hive}/health`,
       reuseExistingServer: false
     },
@@ -61,7 +76,7 @@ export default defineConfig({
       VITE_ALLOW_ACTIVE_SIGNING: 'true',
       VITE_HIVE_RPC_NODES: hiveNodes
     }),
-    serveBuilt('examples/basic', 'app', ports.app, { VITE_VAULT_URL: urls.vault }),
-    serveBuilt('examples/basic', 'hive-app', ports.hiveApp, { VITE_VAULT_URL: urls.hiveVault })
+    serveApp(ports.app, urls.vault),
+    serveApp(ports.hiveApp, urls.hiveVault)
   ]
 })

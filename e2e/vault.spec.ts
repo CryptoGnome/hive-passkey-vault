@@ -24,11 +24,10 @@ test.describe('everyday use', () => {
     const user = uniqueName()
     let vault!: Awaited<ReturnType<typeof signUp>>['vault']
 
-    await test.step('sign up and get keys for account creation', async () => {
+    await test.step('sign up: the app backend creates the Hive account', async () => {
       const signup = await signUp(page, user)
       vault = signup.vault
-      const { publicKeys } = await createHiveAccount(request, user, signup.phrase)
-      await expect(appResult(page)).toContainText(publicKeys.owner)
+      await expect(appResult(page)).toContainText(signup.keys.publicKeys.owner)
       await expect(appResult(page)).toContainText('"usedPrf": true')
     })
 
@@ -38,6 +37,7 @@ test.describe('everyday use', () => {
       await page.getByRole('button', { name: 'Log in' }).click()
       await vault.getByRole('button', { name: 'Unlock with Passkey (PRF)' }).click()
       await expect(appResult(page)).toContainText('"postingPublicKey"')
+      await expect(page.getByLabel('Signed in as')).toHaveText(`@${user}`)
     })
 
     await test.step('send a game action without another prompt', async () => {
@@ -46,14 +46,29 @@ test.describe('everyday use', () => {
     })
     const sent = await acceptedTransactions(request, user)
     expect(sent.map(t => t.role)).toEqual(['posting'])
+
+    await test.step('reload the app: still signed in, but the vault asks for the passkey again', async () => {
+      await page.reload()
+      await expect(page.getByLabel('Signed in as')).toHaveText(`@${user}`)
+      await page.getByLabel('Hive username').fill(user)
+      await page.getByRole('button', { name: 'Send game action' }).click()
+      await vault.getByRole('button', { name: 'Unlock with Passkey (PRF)' }).click()
+      await expect(appResult(page)).toContainText('"txId"')
+    })
+
+    await test.step('log out of the vault and of the app backend', async () => {
+      await page.getByRole('button', { name: 'Log out' }).click()
+      await expect(vault.getByText('Locked', { exact: true })).toBeVisible()
+      await expect(page.getByLabel('Signed in as')).toHaveText('nobody')
+      expect(await (await page.request.get('/api/me')).json()).toEqual({ username: null })
+    })
   })
 
-  test('a login can be verified by the app backend', async ({ page, request }) => {
+  test('a login can be verified by the app backend', async ({ page }) => {
     const user = uniqueName()
-    const { phrase } = await signUp(page, user)
-    const account = await createHiveAccount(request, user, phrase)
+    const { keys } = await signUp(page, user)
     const proof = await call(page, 'signChallenge', { username: user, message: 'nonce-1' })
-    expect(await verifyChallengeSignature('nonce-1', String(proof.signature), account.publicKeys.posting)).toBe(true)
+    expect(await verifyChallengeSignature('nonce-1', String(proof.signature), keys.publicKeys.posting)).toBe(true)
   })
 
   test('the vault locks itself after being idle', async ({ page }) => {
@@ -67,8 +82,7 @@ test.describe('everyday use', () => {
 
   test('any enrolled passkey unlocks the vault, not only the first', async ({ page, request }) => {
     const user = uniqueName()
-    const { vault, phrase } = await signUp(page, user)
-    const { privateKeys } = await createHiveAccount(request, user, phrase)
+    const { vault, keys } = await signUp(page, user)
 
     // Put a passkey that lives on some other device in the first slot.
     const record = await (await request.get(`${urls.api}/vaults/${user}`)).json()
@@ -80,7 +94,7 @@ test.describe('everyday use', () => {
       data: {
         record: { ...record, prfSlots: [elsewhere, ...record.prfSlots] },
         challengeNonce: challenge.nonce,
-        signature: await signChallengeWithWif(privateKeys.posting, challenge.message)
+        signature: await signChallengeWithWif(keys.privateKeys.posting, challenge.message)
       }
     })
     expect(saved.status()).toBe(200)
@@ -95,8 +109,7 @@ test.describe('everyday use', () => {
 test.describe('active-key transactions', () => {
   test('a transfer waits for approval and is signed with the active key', async ({ page, request }) => {
     const user = uniqueName()
-    const { vault, phrase } = await signUp(page, user)
-    await createHiveAccount(request, user, phrase)
+    const { vault } = await signUp(page, user)
 
     await page.getByRole('button', { name: 'Transfer 1 HIVE' }).click()
     const approve = vault.getByRole('button', { name: 'Approve with Passkey (Active Key)' })
@@ -112,8 +125,7 @@ test.describe('active-key transactions', () => {
 
   test('a transfer is sent once when a node takes it but fails to answer', async ({ page, request }) => {
     const user = uniqueName()
-    const { vault, phrase } = await signUp(page, user)
-    await createHiveAccount(request, user, phrase)
+    const { vault } = await signUp(page, user)
     await request.post(`${urls.hive}/control/drop-reply`, { data: { username: user } })
 
     await page.getByRole('button', { name: 'Transfer 1 HIVE' }).click()
@@ -126,8 +138,7 @@ test.describe('active-key transactions', () => {
 
   test('a transfer cannot be rejected once it is being sent', async ({ page, request }) => {
     const user = uniqueName()
-    const { vault, phrase } = await signUp(page, user)
-    await createHiveAccount(request, user, phrase)
+    const { vault } = await signUp(page, user)
 
     let release = () => {}
     const held = new Promise<void>(resolve => (release = resolve))
@@ -141,8 +152,7 @@ test.describe('active-key transactions', () => {
 
   test('a second request cannot replace the one being approved', async ({ page, request }) => {
     const user = uniqueName()
-    const { vault, phrase } = await signUp(page, user)
-    await createHiveAccount(request, user, phrase)
+    const { vault } = await signUp(page, user)
 
     const small = call(page, 'broadcastOperations', transferFrom(user, '1.000 HIVE'))
     await expect(vault.getByText('1.000 HIVE')).toBeVisible()
@@ -162,8 +172,7 @@ test.describe('active-key transactions', () => {
     request
   }) => {
     const user = uniqueName()
-    const { vault, phrase } = await signUp(page, user)
-    await createHiveAccount(request, user, phrase)
+    const { vault } = await signUp(page, user)
 
     const result = call(page, 'broadcastOperations', { ...transferFrom(user), username: uniqueName() })
     await vault.getByRole('button', { name: 'Approve with Passkey (Active Key)' }).click()
@@ -219,6 +228,23 @@ test.describe('account ownership', () => {
       await vault.getByRole('button', { name: 'Re-derive Keys & Enroll New Passkey' }).click()
       await expect(vault.getByText(`Recovered @${user} and enrolled a new PRF passkey.`)).toBeVisible()
     })
+  })
+
+  test('the example backend refuses a login that is not signed by the account', async ({ page, request }) => {
+    const [user, victim] = [uniqueName(), uniqueName()]
+    await createHiveAccount(request, victim)
+    await signUp(page, user)
+    const logIn = async (username: string, message: string) => {
+      const { signature } = await call(page, 'signChallenge', { username: user, message })
+      return (await request.post('/api/login', { data: { username, message, signature } })).status()
+    }
+    const newMessage = async () => (await (await request.post('/api/login-message')).json()).message as string
+
+    expect(await logIn(victim, await newMessage())).toBe(400)
+    expect(await logIn(user, 'a message the backend never issued')).toBe(400)
+    const message = await newMessage()
+    expect(await logIn(user, message)).toBe(200)
+    expect(await logIn(user, message)).toBe(400) // single use
   })
 
   test('a made-up password cannot log in as someone else', async ({ page, request }) => {

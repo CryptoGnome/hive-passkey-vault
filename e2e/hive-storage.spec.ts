@@ -1,4 +1,3 @@
-import type { SignupResult } from '@hive-passkey-vault/client'
 import type { VaultRecord } from '@hive-passkey-vault/core'
 import type { APIRequestContext, Page } from '@playwright/test'
 import { urls } from './env'
@@ -22,14 +21,6 @@ async function metadataOnHive(request: APIRequestContext, user: string) {
   return (await (await request.get(`${urls.hive}/control/metadata?user=${user}`)).json()) as Metadata
 }
 
-/** Signs up through the app and creates the account the way an app backend has to. */
-async function signUpOnHive(page: Page, request: APIRequestContext, user: string) {
-  const { vault, phrase } = await signUp(page, user, { url: urls.hiveApp })
-  const result = JSON.parse((await appResult(page).textContent())!) as SignupResult
-  await createHiveAccount(request, user, phrase, result.jsonMetadata)
-  return { vault, phrase, result }
-}
-
 /** Uses the vault's own screen to import an account with its master password. */
 async function recover(vault: Page, user: string, masterPassword: string) {
   await vault.getByRole('button', { name: 'Recover / Enroll New Passkey' }).click()
@@ -46,11 +37,11 @@ async function unlock(vault: Page, user: string) {
 
 test('a new player plays and transfers with nothing but Hive behind the vault', async ({ page, request }) => {
   const user = uniqueName()
-  const { vault, phrase, result } = await signUpOnHive(page, request, user)
+  const { vault, phrase, keys } = await signUp(page, user, { url: urls.hiveApp })
 
   await test.step('nothing readable is published', async () => {
-    const { privateKeys } = await createHiveAccount(request, user, phrase)
-    for (const secret of [phrase, ...Object.values(privateKeys)]) expect(result.jsonMetadata).not.toContain(secret)
+    const published = JSON.stringify(await metadataOnHive(request, user))
+    for (const secret of [phrase, ...Object.values(keys.privateKeys)]) expect(published).not.toContain(secret)
   })
 
   await test.step('come back later: the vault reads the record from Hive', async () => {
@@ -89,7 +80,7 @@ test('logging in never asks the passkey for the active-key secret', async ({ pag
     }
   })
   const user = uniqueName()
-  const { vault } = await signUpOnHive(page, request, user)
+  const { vault } = await signUp(page, user, { url: urls.hiveApp })
   const slot = (await metadataOnHive(request, user)).hive_passkey_vault!.localhost.prfSlots[0]
   const asked = () => vault.evaluate(() => (window as unknown as { asked: string[][] }).asked)
   await vault.reload()
@@ -134,7 +125,7 @@ test('metadata that is not a JSON object is left alone', async ({ context, reque
 
 test('a vault sealed before a key change on Hive is not used', async ({ page, request }) => {
   const user = uniqueName()
-  const { vault } = await signUpOnHive(page, request, user)
+  const { vault } = await signUp(page, user, { url: urls.hiveApp })
   const { masterPassword } = await createHiveAccount(request, user) // same name, new keys
   await vault.reload()
   await unlock(vault, user)

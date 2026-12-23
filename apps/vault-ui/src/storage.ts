@@ -121,7 +121,10 @@ class HttpVaultStorage implements VaultStorageAdapter {
 class HiveVaultStorage implements VaultStorageAdapter {
   private readonly host = window.location.hostname
 
-  constructor(private readonly rpcNodes: string[]) {}
+  constructor(
+    private readonly rpcNodes: string[],
+    private readonly chainId?: string
+  ) {}
 
   /**
    * Prefers an answer that has metadata. A node may run without the metadata plugin and report none,
@@ -175,9 +178,11 @@ class HiveVaultStorage implements VaultStorageAdapter {
         ]
       ],
       wif: activeWif,
-      rpcNodes: this.rpcNodes
+      rpcNodes: this.rpcNodes,
+      chainId: this.chainId
     })
-    // A node accepting the transaction does not mean it reached a block, so wait until it can be read back.
+    // Wait until the record can be read back. Nodes also show transactions still waiting for a block, so this proves
+    // that Hive accepted the update, not that it is final.
     const credentialId = record.prfSlots[0].credentialId
     for (let attempt = 0; attempt < 20; attempt++) {
       const saved = await this.getByUsername(record.username).catch(() => null)
@@ -190,5 +195,5 @@ class HiveVaultStorage implements VaultStorageAdapter {
 
 export function createVaultStorage(config: VaultUiConfig): VaultStorageAdapter {
   if (config.storage === 'api') return new HttpVaultStorage(config.vaultApiUrl!)
-  return config.storage === 'local' ? new LocalDemoVaultStorage() : new HiveVaultStorage(config.rpcNodes)
+  return config.storage === 'local' ? new LocalDemoVaultStorage() : new HiveVaultStorage(config.rpcNodes, config.chainId)
 }

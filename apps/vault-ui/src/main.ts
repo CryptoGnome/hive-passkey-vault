@@ -747,7 +747,8 @@ function confirmAndSignActiveOp(
         const broadcastRes = await signAndBroadcastOperations({
           operations: params.operations,
           wif: activeWif,
-          rpcNodes: config.rpcNodes
+          rpcNodes: config.rpcNodes,
+          chainId: config.chainId
         })
         renderIdleScreen(`Active tx broadcast: ${broadcastRes.txId}`)
         resolve(broadcastRes)
@@ -821,7 +822,8 @@ async function handleRpcRequest(origin: string, req: VaultRequestEnvelope): Prom
       return signAndBroadcastOperations({
         operations: p.operations,
         wif: active.postingSecrets.postingWif,
-        rpcNodes: config.rpcNodes
+        rpcNodes: config.rpcNodes,
+        chainId: config.chainId
       })
     }
     default:

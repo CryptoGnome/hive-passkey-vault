@@ -8,6 +8,8 @@ export interface VaultUiConfig {
   allowedOrigins: string[]
   allowActiveSigning: boolean
   rpcNodes: string[]
+  /** Undefined means Hive mainnet. */
+  chainId?: string
   vaultApiUrl: string | null
   storage: VaultStorageKind
   sessionIdleMs: number
@@ -32,6 +34,7 @@ export function loadVaultConfig(): VaultUiConfig {
     ]),
     allowActiveSigning: env.VITE_ALLOW_ACTIVE_SIGNING === 'true',
     rpcNodes: parseCsv(env.VITE_HIVE_RPC_NODES, DEFAULT_HIVE_RPC_NODES),
+    chainId: env.VITE_HIVE_CHAIN_ID?.trim() || undefined,
     vaultApiUrl,
     storage: env.VITE_VAULT_STORAGE === 'local' ? 'local' : vaultApiUrl ? 'api' : 'hive',
     sessionIdleMs: 30 * 60 * 1000

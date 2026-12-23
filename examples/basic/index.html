@@ -6,23 +6,33 @@
     <title>Hive Passkey Vault example</title>
     <style>
       body { margin: 24px auto; max-width: 640px; padding: 0 12px; background: #0b0f14; color: #e6edf3; font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+      h1 { font-size: 16px; }
+      h2 { font-size: 13px; margin: 0 0 6px; color: #9aa4b2; }
+      section { border: 1px solid #333c48; padding: 9px; margin: 8px 0; }
       input, button { font: inherit; color: inherit; background: #121822; border: 1px solid #333c48; padding: 5px 9px; }
       button { cursor: pointer; }
-      form, div { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
       pre { border: 1px solid #333c48; padding: 9px; white-space: pre-wrap; overflow-wrap: anywhere; }
     </style>
   </head>
   <body>
     <h1>Hive Passkey Vault example</h1>
-    <label>Hive username <input id="username" autocomplete="off" /></label>
-    <div>
+    <p>Signed in as: <output id="me" aria-label="Signed in as">nobody</output></p>
+    <section>
+      <h2>1. Account</h2>
+      <label>Hive username <input id="username" autocomplete="off" /></label>
       <button id="signup">Sign up</button>
       <button id="login">Log in</button>
-      <button id="prove">Prove login</button>
-      <button id="post">Send game action</button>
-      <button id="transfer">Transfer 1 HIVE</button>
       <button id="logout">Log out</button>
-    </div>
+    </section>
+    <section>
+      <h2>2. Posting key: no prompt while the vault is unlocked</h2>
+      <button id="post">Send game action</button>
+    </section>
+    <section>
+      <h2>3. Active key: approval screen and passkey every time</h2>
+      <button id="token">Send 1 game token</button>
+      <button id="transfer">Transfer 1 HIVE</button>
+    </section>
     <pre role="status" aria-label="Result">Ready.</pre>
     <script type="module" src="./main.js"></script>
   </body>

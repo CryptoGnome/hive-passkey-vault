@@ -56,7 +56,7 @@ export async function openVault(app: Page, button: string, options?: { hasPrf?: 
 
 export const appResult = (app: Page) => app.getByRole('status', { name: 'Result' })
 
-/** Signs a new player up through the example app and returns the popup and the backup phrase. */
+/** Signs a new player up through the example app, whose backend creates the account on Hive. */
 export async function signUp(app: Page, username: string, { url = '/', ...options }: { url?: string; hasPrf?: boolean } = {}) {
   await app.goto(url)
   await app.getByLabel('Hive username').fill(username)
@@ -65,8 +65,8 @@ export async function signUp(app: Page, username: string, { url = '/', ...option
   const phrase = (await vault.getByText(/^P5[A-Za-z0-9]{44}$/).textContent())!
   await vault.getByPlaceholder(/Type character/).fill(phrase[5] + phrase[21])
   await vault.getByRole('button', { name: 'Save Passkey & Seal Vault' }).click()
-  await expect(appResult(app)).toContainText('"publicKeys"')
-  return { vault, phrase }
+  await expect(appResult(app)).toContainText('"accountCreatedIn"')
+  return { vault, phrase, keys: deriveHiveKeyBundle(username, phrase) }
 }
 
 /** Opens the vault directly, as a returning user recovering an account would. */

@@ -1,15 +1,18 @@
 // A stand-in Hive node: real signature and authority checks, no real chain.
 // /a and /b answer as two separate RPC nodes that share one chain.
 import { createServer } from 'node:http'
-import { Signature, Transaction } from 'hive-tx'
+import { PrivateKey, Signature, Transaction } from 'hive-tx'
 
 const accounts = new Map() // username -> { owner, active, posting, memo }
 const metadata = new Map() // username -> json_metadata
+const CREATION_FEE = '3.000 HIVE'
+accounts.set(process.env.CREATOR, { active: PrivateKey.fromString(process.env.CREATOR_KEY).createPublic().toString() })
 const dropReply = new Set() // usernames whose broadcast node /a accepts and then answers with a 502
 const accepted = [] // { txId, user, role, operations, node }
 
 function signerOf([name, body]) {
   if (name === 'transfer') return { user: body.from, role: 'active' }
+  if (name === 'account_create') return { user: body.creator, role: 'active' }
   // Hive asks for the active key as soon as json_metadata is part of the update.
   if (name === 'account_update2') return { user: body.account, role: body.json_metadata ? 'active' : 'posting' }
   if (body.required_auths?.length) return { user: body.required_auths[0], role: 'active' }
@@ -23,6 +26,13 @@ function broadcast(tx, node) {
   if (accounts.get(user)?.[role] !== key) return { error: { message: `missing required ${role} authority` } }
   if (accepted.some(t => t.txId === txId)) return { error: { message: 'Duplicate transaction check failed' } }
   const [name, body] = tx.operations[0]
+  if (name === 'account_create') {
+    if (body.fee !== CREATION_FEE) return { error: { message: 'Must pay the exact account creation fee.' } }
+    if (accounts.has(body.new_account_name)) return { error: { message: 'account already exists' } }
+    const key = role => body[role].key_auths[0][0]
+    accounts.set(body.new_account_name, { owner: key('owner'), active: key('active'), posting: key('posting'), memo: body.memo_key })
+    metadata.set(body.new_account_name, body.json_metadata)
+  }
   if (name === 'account_update2' && body.json_metadata) metadata.set(user, body.json_metadata)
   accepted.push({ txId, user, role, operations: tx.operations, node })
   return node === '/a' && dropReply.has(user) ? null : { result: {} }
@@ -45,6 +55,7 @@ function rpc(node, { method, params }) {
       })
     }
   }
+  if (method === 'condenser_api.get_chain_properties') return { result: { account_creation_fee: CREATION_FEE } }
   if (method === 'condenser_api.broadcast_transaction') return broadcast(params[0], node)
   return { error: { message: `unsupported method ${method}` } }
 }

@@ -10,7 +10,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/CryptoGnome/hive-passkey-vault/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/CryptoGnome/hive-passkey-vault/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=for-the-badge)](./LICENSE)
 
-[Quickstart](#quickstart) · [Packages](#packages) · [How It Works](#how-it-works) · [Self-Hosting](#self-hosting) · [Security Model](./SECURITY.md)
+[Quickstart](#quickstart) · [Packages](#packages) · [How It Works](#how-it-works) · [Storage](#where-the-encrypted-vault-is-stored) · [Self-Hosting](#self-hosting) · [Security Model](./SECURITY.md)
 
 </div>
 
@@ -18,10 +18,10 @@
 
 - **Zero Custody, Zero Extensions Required:** Users log in with Face ID, Touch ID, Windows Hello, iCloud Keychain, Google Password Manager, or 1Password — no browser extension needed up front.
 - **Real Hive Accounts, Zero Lock-In:** Standard `P5...` Hive master passwords and `PrivateKey.fromLogin` key derivation. Every player can export or recover into Hive Keychain, Peak Vault, or any Hive wallet at any time.
-- **Split Posting & Active Security:** Posting keys unlock into vault RAM for smooth gameplay; active keys live in a separate encrypted blob and are never cached, and require a fresh passkey tap + visible confirmation screen per transaction. Devices without passkey PRF can only sign posting operations.
+- **Split Posting & Active Security:** Posting keys unlock into vault RAM for smooth gameplay; active keys are stored only if you turn active signing on, in a separate encrypted blob with its own passkey secret. They are never cached, and every transaction needs a visible confirmation screen + fresh passkey tap. Devices without passkey PRF can only sign posting operations.
 - **Drop-In Zero-Dependency Client:** `@hive-passkey-vault/client` has **0 runtime dependencies** and talks to your isolated vault origin (`vault.yourapp.com`) over strict origin-verified `postMessage`.
 
-> **Status:** Early development (`v0.1.0`). The full flow is covered by end-to-end tests in Chromium with a virtual passkey and a fake Hive node. Not yet tested on real phones, Safari or Firefox, and not externally audited — review [SECURITY.md](./SECURITY.md) before production use.
+> **Status:** Early development (`v0.1.0`). The full flow is covered by end-to-end tests in Chromium with a virtual passkey, against a fake Hive node and a private testnet running Hive's own node software. Not yet tested on real phones, Safari or Firefox, or by writing to Hive mainnet, and not externally audited — review [SECURITY.md](./SECURITY.md) before production use.
 
 ---
 
@@ -46,9 +46,20 @@ const vault = new HivePasskeyVaultClient({
 
 // Sign up a new player (generates keys in the vault + mandatory backup phrase check)
 const signup = await vault.signup({ username: 'commander-one' })
-console.log('Public keys for account_create:', signup.publicKeys)
 
-// Unlock an existing vault with passkey
+// Your backend creates the Hive account with these keys and this exact json_metadata.
+// `/api/create-account` stands for your own endpoint.
+await fetch('/api/create-account', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({
+    username: signup.username,
+    publicKeys: signup.publicKeys,
+    jsonMetadata: signup.jsonMetadata
+  })
+})
+
+// On later visits: unlock the existing vault with the passkey
 const session = await vault.login({ username: 'commander-one' })
 
 // Broadcast a posting op (smooth session signing)
@@ -59,7 +70,8 @@ await vault.broadcastCustomJson({
   json: { action: 'claim' }
 })
 
-// Broadcast an active op (opens vault confirmation screen + fresh passkey tap)
+// Broadcast an active op (opens vault confirmation screen + fresh passkey tap).
+// Needs a vault built with VITE_ALLOW_ACTIVE_SIGNING=true.
 await vault.broadcastCustomJson({
   username: session.username,
   id: 'hivedex',
@@ -69,7 +81,9 @@ await vault.broadcastCustomJson({
 })
 ```
 
-`signup` returns public keys and `jsonMetadata`. Your backend creates the Hive account with those keys and **exactly that `json_metadata`**: it is the encrypted vault, and passkey login does not work without it. [`examples/basic`](./examples/basic) is a complete page you can copy from.
+`signup` returns public keys and `jsonMetadata`. Your backend creates the Hive account with those keys and **exactly that `json_metadata`**: it is the encrypted vault, and passkey login does not work without it. [`examples/basic`](./examples/basic) is a complete app you can copy from, backend included.
+
+The vault stays unlocked while its window is open, for up to 30 idle minutes. Reloading your app's page locks it: the next call asks for the passkey again.
 
 Rejected calls throw a `VaultClientError` with a `code`:
 
@@ -81,12 +95,12 @@ Rejected calls throw a `VaultClientError` with a `code`:
 | `VAULT_BUSY` | The vault is still showing an earlier request |
 | `HANDSHAKE_TIMEOUT` | The vault did not answer; usually your origin is missing from `VITE_ALLOWED_ORIGINS` |
 | `REQUEST_TIMEOUT` | No answer within `timeoutMs`; the user may still finish in the vault window |
-| `ACTIVE_UNAVAILABLE` | This device has no passkey PRF support, so it cannot sign active operations |
+| `ACTIVE_UNAVAILABLE` | The vault has no active key to sign with: the device has no passkey PRF support, or the vault was created while active signing was off |
 | `VAULT_ERROR` | Anything else, see `message` |
 
 #### Logging users in to your backend
 
-A `login()` result comes from the browser, so your backend must not trust it. Have the backend issue a random single-use message, sign it with `vault.signChallenge({ username, message })`, and check the signature against the chain:
+A `login()` result comes from the browser, so your backend must not trust it. Have the backend issue a random single-use message, sign it with `vault.signChallenge({ username, message })`, and check the signature against the chain. This uses `@hive-passkey-vault/core`, packed and installed the same way as the client:
 
 ```ts
 import { fetchOnChainPostingKeys, verifyChallengeSignature } from '@hive-passkey-vault/core'
@@ -112,16 +126,36 @@ VITE_VAULT_STORAGE=local pnpm dev:vault
 pnpm dev:example
 ```
 
+[`examples/basic`](./examples/basic) is the reference to copy from: a page (`main.js`) and a small backend (`server.mjs`) that creates Hive accounts and verifies logins. Creating accounts needs a Hive account that pays for them; the rest works without one.
+
+| Variable for `pnpm dev:example` | Description |
+|---|---|
+| `HIVE_CREATOR`, `HIVE_CREATOR_ACTIVE_KEY` | The account that pays for new players, and its active key. Keep it in the backend only |
+| `HIVE_USE_CLAIMED_TOKEN` | Set `true` to spend a claimed account token instead of the creation fee (3 HIVE) |
+| `HIVE_RPC_NODES`, `HIVE_CHAIN_ID` | Hive nodes, and the chain ID when they belong to a testnet |
+
+A new account starts with few Resource Credits. The 3 HIVE fee bought about 28 game actions per 5 days in December 2026, so an active game has to delegate Hive Power or Resource Credits to its players.
+
 Use `localhost`, not `127.0.0.1`, in the browser: passkeys do not work on IP addresses.
 
 ### 3. Test
 
 ```bash
 pnpm test:e2e         # whole flow in Chromium: virtual passkey, Hive and API storage, fake Hive node that checks signatures
+pnpm test:live        # the example app against a real Hive testnet node, see below
 pnpm check:consumer   # installs the packed packages into an empty project and uses them there
 ```
 
 The E2E run needs Chromium (`pnpm exec playwright install chromium`, or a system `/usr/bin/chromium`) and leaves its results in `e2e-report/summary.md`.
+
+`test:live` signs up, logs in, plays, pays and recovers with real blocks, fees and signature checks. It needs a testnet node; this builds a private one from Hive's source (once; it can take half an hour and about 2 GB of memory per CPU core):
+
+```bash
+docker build -t hive-testnet e2e/testnet
+docker run --rm -p 127.0.0.1:8091:8091 hive-testnet
+```
+
+The first run takes about two minutes, until the chain charges the same creation fee as mainnet. The transactions are listed in `e2e-report/live-transactions.md`.
 
 ---
 
@@ -199,6 +233,7 @@ Deploy [`apps/vault-ui`](./apps/vault-ui) as a static site on its own dedicated 
 | `VITE_ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated parent app origins allowed to send `postMessage` requests. Always set this in production: a listed origin can sign posting operations without a prompt while the vault is unlocked |
 | `VITE_ALLOW_ACTIVE_SIGNING` | `false` | Set `true` to store the encrypted active key and allow active-key ops (always requires fresh passkey tap + approval UI) |
 | `VITE_HIVE_RPC_NODES` | `https://api.hive.blog,https://api.deathwing.me` | Comma-separated Hive L1 RPC endpoints |
+| `VITE_HIVE_CHAIN_ID` | *(empty = mainnet)* | Chain ID, only when the nodes belong to a testnet |
 | `VITE_VAULT_API_URL` | *(empty = store on Hive)* | Base URL of your ciphertext API (e.g. `https://api.yourapp.com/vault`) |
 | `VITE_VAULT_STORAGE` | *(empty)* | Set `local` to keep records in this browser only, for local development |
 

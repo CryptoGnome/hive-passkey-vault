@@ -110,6 +110,8 @@ export async function verifyChallengeSignature(
   }
 }
 
+const HIVE_MAINNET_CHAIN_ID = hiveTxConfig.chain_id
+
 export const DEFAULT_HIVE_RPC_NODES = ['https://api.hive.blog', 'https://api.deathwing.me']
 
 /** Runs `attempt` against each node in turn and returns the first success. */
@@ -163,6 +165,8 @@ export async function signAndBroadcastOperations(params: {
   operations: HiveOperation[]
   wif: string
   rpcNodes?: string[]
+  /** Set only for a testnet; signatures are valid on one chain. */
+  chainId?: string
   expirationSeconds?: number
 }): Promise<BroadcastResult> {
   const { operations, wif, rpcNodes, expirationSeconds = 60 } = params
@@ -174,6 +178,7 @@ export async function signAndBroadcastOperations(params: {
   // resend the same signed transaction: the chain drops duplicates, but would run a re-signed copy again.
   const trx = new Transaction()
   await tryNodes(rpcNodes, () => trx.create(operations, expirationSeconds))
+  hiveTxConfig.chain_id = params.chainId || HIVE_MAINNET_CHAIN_ID
   trx.sign(PrivateKey.fromString(wif))
   const { txId } = trx.digest()
 

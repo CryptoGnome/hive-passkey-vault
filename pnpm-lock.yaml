@@ -45,6 +45,9 @@ importers:
       '@hive-passkey-vault/client':
         specifier: workspace:*
         version: link:../../packages/client
+      '@hive-passkey-vault/core':
+        specifier: workspace:*
+        version: link:../../packages/core
     devDependencies:
       vite:
         specifier: ^6.2.6
