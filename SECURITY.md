@@ -27,6 +27,8 @@
 - **Shared or stolen non-PRF device:** The local fallback unlocks without any passkey or password. Anyone using that browser profile can sign posting operations as the user until **Forget This Device** is pressed.
 - **Hive storage is permanent:** Old records stay in the chain's history. Replacing a passkey does not withdraw the old record, so if a passkey is ever compromised, change the account's keys on Hive.
 - **Posting/active separation:** Login asks the passkey only for the posting secret, which cannot open the active key. Malicious code on the vault origin could still ask for both secrets in one tap, so the only complete protection is not storing the active key (the default).
+- **Key export:** **Export My Keys** shows the posting, memo and (if stored) active keys so a user can move to another wallet. It starts only from the vault's own screen, never from an app request, always needs a fresh passkey tap, and hides the keys after 5 minutes. One tap here releases both the posting and active secrets. It is not available on non-PRF devices, and it cannot show the owner key or master password, which are never stored.
+- **Lost domain:** Passkeys and records are tied to the vault's hostname. If the hosting goes away, the same page can be put back at the same address. If the domain is lost, passkeys stop working and only the master password or exported keys remain. Whoever registers the domain next could show users a fake vault that unlocks their keys, so keep it registered for as long as anyone uses it.
 - **Lost passkey:** Restored via synced passkeys (iCloud / Google / 1Password) or via the offline `P5...` master password (**Recover / Enroll New Passkey**), which replaces all previously enrolled passkeys.
 
 ## Reporting a Vulnerability
