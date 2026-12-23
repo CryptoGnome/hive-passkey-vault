@@ -135,10 +135,15 @@ export async function registerPasskeyWithPrf(params: {
   }
 }
 
+/**
+ * Asks for a passkey and evaluates its PRF. Pass `slots` to accept any passkey enrolled in a vault,
+ * each with its own salt; the result says which one the user picked.
+ */
 export async function authenticateWithPrf(params: {
-  prfSalt: Uint8Array
+  prfSalt?: Uint8Array
   rpId?: string
   credentialId?: string
+  slots?: Array<{ credentialId: string; prfSalt: string; transports?: string[] }>
   challenge?: Uint8Array
 }): Promise<PasskeyAssertionResult> {
   if (typeof window === 'undefined' || !window.PublicKeyCredential) {
@@ -146,7 +151,14 @@ export async function authenticateWithPrf(params: {
   }
 
   const rpId = params.rpId ?? window.location.hostname
-  const prfSalt = asBufferBytes(params.prfSalt)
+  const slots =
+    params.slots ??
+    (params.credentialId && params.prfSalt
+      ? [{ credentialId: params.credentialId, prfSalt: toBase64Url(params.prfSalt) }]
+      : [])
+  if (!slots.length && !params.prfSalt) {
+    throw new Error('Either slots or prfSalt is required.')
+  }
   const publicKey: PublicKeyCredentialRequestOptions = {
     challenge: params.challenge ? asBufferBytes(params.challenge) : randomBytes(32),
     rpId,
@@ -154,20 +166,17 @@ export async function authenticateWithPrf(params: {
     timeout: 60_000
   }
 
-  if (params.credentialId) {
-    publicKey.allowCredentials = [
-      {
-        type: 'public-key',
-        id: fromBase64Url(params.credentialId)
-      }
-    ]
+  if (slots.length) {
+    publicKey.allowCredentials = slots.map(slot => ({
+      type: 'public-key',
+      id: fromBase64Url(slot.credentialId),
+      transports: slot.transports as AuthenticatorTransport[] | undefined
+    }))
     publicKey.extensions = {
       prf: {
-        evalByCredential: {
-          [params.credentialId]: {
-            first: prfSalt
-          }
-        }
+        evalByCredential: Object.fromEntries(
+          slots.map(slot => [slot.credentialId, { first: fromBase64Url(slot.prfSalt) }])
+        )
       }
     } as AuthenticationExtensionsClientInputs
   } else {
@@ -175,7 +184,7 @@ export async function authenticateWithPrf(params: {
     publicKey.extensions = {
       prf: {
         eval: {
-          first: prfSalt
+          first: asBufferBytes(params.prfSalt!)
         }
       }
     } as AuthenticationExtensionsClientInputs

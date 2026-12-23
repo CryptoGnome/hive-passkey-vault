@@ -1,7 +1,13 @@
 {
   "name": "@hive-passkey-vault/server",
   "version": "0.1.0",
+  "description": "Authenticated ciphertext API for Hive Passkey Vault, standalone or mounted in a Node server.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CryptoGnome/hive-passkey-vault.git",
+    "directory": "packages/server"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -10,6 +16,14 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     }
+  },
+  "files": [
+    "dist",
+    "src",
+    "!src/**/*.spec.ts"
+  ],
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

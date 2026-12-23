@@ -1,0 +1,58 @@
+import { existsSync } from 'node:fs'
+import { defineConfig, devices } from '@playwright/test'
+import { hiveNodes, ports, urls } from './e2e/env'
+
+// Use a system Chromium when there is one; otherwise `npx playwright install chromium`.
+const systemChromium = '/usr/bin/chromium'
+const executablePath = !process.env.CI && existsSync(systemChromium) ? systemChromium : undefined
+
+const serveBuilt = (cwd: string, name: string, port: number, env: Record<string, string>) => ({
+  command: `npx vite build --outDir ../../.e2e/${name} --emptyOutDir && npx vite preview --outDir ../../.e2e/${name} --port ${port} --strictPort --host 127.0.0.1`,
+  cwd,
+  env,
+  url: `http://127.0.0.1:${port}`,
+  reuseExistingServer: false,
+  timeout: 60_000
+})
+
+export default defineConfig({
+  testDir: './e2e',
+  outputDir: './test-results',
+  fullyParallel: true,
+  forbidOnly: !!process.env.CI,
+  retries: process.env.CI ? 1 : 0,
+  timeout: 20_000,
+  reporter: [['list'], ['./e2e/reporters/failure-pages.mjs', { outputFolder: 'e2e-report' }]],
+  use: { baseURL: urls.app, trace: 'retain-on-failure', screenshot: 'only-on-failure' },
+  projects: [
+    { name: 'chromium', use: { ...devices['Desktop Chrome'], launchOptions: { executablePath } } }
+  ],
+  webServer: [
+    {
+      command: 'node e2e/fake-hive.mjs',
+      env: { PORT: String(ports.hive) },
+      url: `${urls.hive}/health`,
+      reuseExistingServer: false
+    },
+    {
+      command: 'node -e "fs.rmSync(\'.e2e/vaults.json\',{force:true})" && node packages/server/dist/standalone.js',
+      env: {
+        VAULT_API_PORT: String(ports.api),
+        VAULT_DATA_FILE: '.e2e/vaults.json',
+        VAULT_ALLOWED_ORIGINS: urls.vault,
+        VAULT_HIVE_RPC_NODES: hiveNodes,
+        VAULT_RATE_LIMIT_PER_MINUTE: '0'
+      },
+      url: `${urls.api}/health`,
+      reuseExistingServer: false
+    },
+    serveBuilt('apps/vault-ui', 'vault', ports.vault, {
+      VITE_ALLOWED_ORIGINS: urls.app,
+      VITE_ALLOW_ACTIVE_SIGNING: 'true',
+      VITE_HIVE_RPC_NODES: hiveNodes,
+      VITE_VAULT_API_URL: urls.api
+    }),
+    serveBuilt('apps/vault-ui', 'default-vault', ports.defaultVault, { VITE_ALLOWED_ORIGINS: urls.app }),
+    serveBuilt('examples/basic', 'app', ports.app, { VITE_VAULT_URL: urls.vault })
+  ]
+})

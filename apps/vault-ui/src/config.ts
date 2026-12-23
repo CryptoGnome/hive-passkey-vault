@@ -1,3 +1,5 @@
+import { DEFAULT_HIVE_RPC_NODES } from '@hive-passkey-vault/core'
+
 export interface VaultUiConfig {
   appName: string
   allowedOrigins: string[]
@@ -24,10 +26,7 @@ export function loadVaultConfig(): VaultUiConfig {
       'http://127.0.0.1:5173'
     ]),
     allowActiveSigning: env.VITE_ALLOW_ACTIVE_SIGNING === 'true',
-    rpcNodes: parseCsv(env.VITE_HIVE_RPC_NODES, [
-      'https://api.hive.blog',
-      'https://api.deathwing.me'
-    ]),
+    rpcNodes: parseCsv(env.VITE_HIVE_RPC_NODES, DEFAULT_HIVE_RPC_NODES),
     vaultApiUrl: env.VITE_VAULT_API_URL?.trim() || null,
     sessionIdleMs: 30 * 60 * 1000
   }

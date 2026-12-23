@@ -18,16 +18,24 @@
 
 - **Zero Custody, Zero Extensions Required:** Users log in with Face ID, Touch ID, Windows Hello, iCloud Keychain, Google Password Manager, or 1Password — no browser extension needed up front.
 - **Real Hive Accounts, Zero Lock-In:** Standard `P5...` Hive master passwords and `PrivateKey.fromLogin` key derivation. Every player can export or recover into Hive Keychain, Peak Vault, or any Hive wallet at any time.
-- **Split Posting & Active Security:** Posting keys unlock into vault RAM for smooth gameplay; active keys live in a separate encrypted blob, are never cached, and require a fresh passkey tap + visible confirmation screen per transaction.
+- **Split Posting & Active Security:** Posting keys unlock into vault RAM for smooth gameplay; active keys live in a separate encrypted blob and are never cached, and require a fresh passkey tap + visible confirmation screen per transaction. Devices without passkey PRF can only sign posting operations.
 - **Drop-In Zero-Dependency Client:** `@hive-passkey-vault/client` has **0 runtime dependencies** and talks to your isolated vault origin (`vault.yourapp.com`) over strict origin-verified `postMessage`.
 
-> **Status:** Early development (`v0.1.0`). Core cryptography, split-DEK vault, zero-dep client, isolated vault UI, and authenticated ciphertext API are built and tested. Not yet externally audited — review [SECURITY.md](./SECURITY.md) before production use.
+> **Status:** Early development (`v0.1.0`). The full flow is covered by end-to-end tests in Chromium with a virtual passkey and a fake Hive node. Not yet tested on real phones, Safari or Firefox, and not externally audited — review [SECURITY.md](./SECURITY.md) before production use.
 
 ---
 
 ## Quickstart
 
 ### 1. Integrate in your Hive app (Vue, React, Svelte, or vanilla JS)
+
+The packages are not on npm yet. Until they are, build a tarball and install that:
+
+```bash
+pnpm install && pnpm build
+pnpm --filter @hive-passkey-vault/client pack --pack-destination /path/to/your-app
+cd /path/to/your-app && npm install ./hive-passkey-vault-client-0.1.0.tgz
+```
 
 ```ts
 import { HivePasskeyVaultClient } from '@hive-passkey-vault/client'
@@ -61,6 +69,33 @@ await vault.broadcastCustomJson({
 })
 ```
 
+`signup` returns public keys only; your backend creates the Hive account with them. [`examples/basic`](./examples/basic) is a complete page you can copy from.
+
+Rejected calls throw a `VaultClientError` with a `code`:
+
+| Code | Meaning |
+|---|---|
+| `USER_CANCELLED` | The user pressed Cancel or Reject |
+| `POPUP_CLOSED` | The user closed the vault window |
+| `POPUP_BLOCKED` | The browser blocked the popup; call the vault from a click handler |
+| `VAULT_BUSY` | The vault is still showing an earlier request |
+| `HANDSHAKE_TIMEOUT` | The vault did not answer; usually your origin is missing from `VITE_ALLOWED_ORIGINS` |
+| `REQUEST_TIMEOUT` | No answer within `timeoutMs`; the user may still finish in the vault window |
+| `ACTIVE_UNAVAILABLE` | This device has no passkey PRF support, so it cannot sign active operations |
+| `VAULT_ERROR` | Anything else, see `message` |
+
+#### Logging users in to your backend
+
+A `login()` result comes from the browser, so your backend must not trust it. Have the backend issue a random single-use message, sign it with `vault.signChallenge({ username, message })`, and check the signature against the chain:
+
+```ts
+import { fetchOnChainPostingKeys, verifyChallengeSignature } from '@hive-passkey-vault/core'
+
+const keys = (await fetchOnChainPostingKeys(username)) ?? []
+const checks = await Promise.all(keys.map(key => verifyChallengeSignature(message, signature, key)))
+const loggedIn = checks.includes(true)
+```
+
 ### 2. Run locally
 
 ```bash
@@ -75,7 +110,21 @@ pnpm dev:server
 
 # Run the isolated vault UI (http://localhost:5188)
 VITE_VAULT_API_URL=http://127.0.0.1:4188 pnpm dev:vault
+
+# Run the example app (http://localhost:5173)
+pnpm dev:example
 ```
+
+Use `localhost`, not `127.0.0.1`, in the browser: passkeys do not work on IP addresses.
+
+### 3. Test
+
+```bash
+pnpm test:e2e         # whole flow in Chromium: virtual passkey, real API, fake Hive node that checks signatures
+pnpm check:consumer   # installs the packed packages into an empty project and uses them there
+```
+
+The E2E run needs Chromium (`pnpm exec playwright install chromium`, or a system `/usr/bin/chromium`) and leaves its results in `e2e-report/summary.md`.
 
 ---
 
@@ -123,14 +172,18 @@ flowchart LR
 
 ## Self-Hosting
 
-Deploy [`apps/vault-ui`](./apps/vault-ui) as a static site on its own dedicated subdomain (e.g. `vault.yourapp.com`) with its own deploy pipeline, and either run [`packages/server`](./packages/server) standalone or mount `createVaultHttpHandler` inside your existing Node/Express backend using `MongoVaultStore`.
+Deploy [`apps/vault-ui`](./apps/vault-ui) as a static site on its own dedicated subdomain (e.g. `vault.yourapp.com`) with its own deploy pipeline, and either run [`packages/server`](./packages/server) standalone or mount `createVaultHttpHandler` inside your existing Node/Express backend using `MongoVaultStore` (call its `ensureIndexes()` once at startup).
+
+- Send the headers in [`apps/vault-ui/public/_headers`](./apps/vault-ui/public/_headers) with the vault page. Netlify and Cloudflare Pages read that file; on other hosts set them yourself. Do not add `Cross-Origin-Opener-Policy: same-origin`, which cuts the popup off from your app.
+- Run one API process. Pending challenges and rate limits are held in memory.
+- Choose the vault's domain carefully: passkeys are bound to it and stop working if it changes.
 
 ### `apps/vault-ui` build env vars
 
 | Variable | Default | Description |
 |---|---|---|
 | `VITE_VAULT_APP_NAME` | `Hive Passkey Vault` | App name shown in passkey and approval prompts |
-| `VITE_ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated parent app origins allowed to send `postMessage` requests |
+| `VITE_ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated parent app origins allowed to send `postMessage` requests. Always set this in production: a listed origin can sign posting operations without a prompt while the vault is unlocked |
 | `VITE_ALLOW_ACTIVE_SIGNING` | `false` | Set `true` to allow active-key ops (always requires fresh passkey tap + approval UI) |
 | `VITE_HIVE_RPC_NODES` | `https://api.hive.blog,https://api.deathwing.me` | Comma-separated Hive L1 RPC endpoints |
 | `VITE_VAULT_API_URL` | *(empty = local demo store)* | Base URL of your ciphertext API (e.g. `https://api.yourapp.com/vault`) |
@@ -143,6 +196,9 @@ Deploy [`apps/vault-ui`](./apps/vault-ui) as a static site on its own dedicated 
 | `VAULT_API_HOST` | `127.0.0.1` | Bind address |
 | `VAULT_DATA_FILE` | `./data/vaults.json` | Path for `JsonFileVaultStore` |
 | `VAULT_ALLOWED_ORIGINS` | `http://localhost:5188,http://127.0.0.1:5188` | Allowed CORS origins (set to your vault UI origin) |
+| `VAULT_HIVE_RPC_NODES` | `https://api.hive.blog,https://api.deathwing.me` | Hive nodes used to check who owns an account before storing its vault |
+| `VAULT_RATE_LIMIT_PER_MINUTE` | `120` | Requests per client IP per minute; `0` turns the limit off |
+| `VAULT_TRUST_PROXY` | `false` | Set `true` only behind a reverse proxy that sets `X-Forwarded-For` itself; needed there so clients do not share one limit |
 
 ---
 

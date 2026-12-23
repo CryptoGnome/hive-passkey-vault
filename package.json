@@ -2,6 +2,7 @@
   "name": "hive-passkey-vault",
   "version": "0.1.0",
   "private": true,
+  "type": "module",
   "license": "MIT",
   "description": "Non-custodial WebAuthn PRF passkey vault and isolated transaction signer for Hive blockchain apps.",
   "packageManager": "pnpm@10.33.2",
@@ -10,11 +11,17 @@
     "test": "pnpm -r test",
     "typecheck": "pnpm -r typecheck",
     "dev:vault": "pnpm --filter @hive-passkey-vault/vault-ui dev",
-    "dev:server": "pnpm --filter @hive-passkey-vault/server start"
+    "dev:server": "pnpm --filter @hive-passkey-vault/server start",
+    "test:e2e": "pnpm -r build && playwright test",
+    "check:consumer": "pnpm -r build && node scripts/consumer-check.mjs",
+    "dev:example": "pnpm --filter @hive-passkey-vault/example-basic dev"
   },
   "devDependencies": {
+    "@hive-passkey-vault/core": "workspace:*",
+    "@playwright/test": "^1.66.1",
+    "hive-tx": "^5.2.1",
     "typescript": "^5.8.3",
-    "vitest": "^3.1.4"
+    "vitest": "^4.1.12"
   },
   "engines": {
     "node": ">=20",

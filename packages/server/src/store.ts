@@ -25,17 +25,14 @@ export class InMemoryVaultStore implements VaultStore {
 
   async save(record: VaultRecord): Promise<void> {
     const user = record.username.toLowerCase()
-    const existing = this.byUser.get(user)
-    if (existing) {
-      for (const slot of existing.prfSlots) {
-        this.credToUser.delete(slot.credentialId)
-      }
-    }
     for (const slot of record.prfSlots) {
       const owner = this.credToUser.get(slot.credentialId)
       if (owner && owner !== user) {
         throw new Error('Passkey credential is already linked to another account.')
       }
+    }
+    for (const slot of this.byUser.get(user)?.prfSlots ?? []) {
+      this.credToUser.delete(slot.credentialId)
     }
     this.byUser.set(user, structuredClone(record))
     for (const slot of record.prfSlots) {
@@ -58,22 +55,28 @@ export class InMemoryVaultStore implements VaultStore {
  * Simple atomic JSON-file store for small self-hosted setups or local development.
  */
 export class JsonFileVaultStore implements VaultStore {
-  private loaded = false
+  private loading: Promise<void> | null = null
+  private writing: Promise<void> = Promise.resolve()
   private readonly mem = new InMemoryVaultStore()
 
   constructor(private readonly filePath: string) {}
 
-  private async ensureLoaded(): Promise<void> {
-    if (this.loaded) return
-    this.loaded = true
+  /** Every caller waits for the same load. A failed load stays failed, so a damaged file is never overwritten. */
+  private ensureLoaded(): Promise<void> {
+    this.loading ??= this.load()
+    return this.loading
+  }
+
+  private async load(): Promise<void> {
     try {
       const text = await readFile(this.filePath, 'utf8')
       const records = JSON.parse(text) as VaultRecord[]
-      if (Array.isArray(records)) {
-        for (const rec of records) {
-          await this.mem.save(rec)
-          this.index.set(rec.username.toLowerCase(), structuredClone(rec))
-        }
+      if (!Array.isArray(records)) {
+        throw new Error(`${this.filePath} is not a vault data file.`)
+      }
+      for (const rec of records) {
+        await this.mem.save(rec)
+        this.index.set(rec.username.toLowerCase(), structuredClone(rec))
       }
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code
@@ -81,7 +84,14 @@ export class JsonFileVaultStore implements VaultStore {
     }
   }
 
-  private async persist(): Promise<void> {
+  /** Writes run one at a time because they share a temp file. */
+  private persist(): Promise<void> {
+    const write = this.writing.then(() => this.writeSnapshot())
+    this.writing = write.catch(() => {})
+    return write
+  }
+
+  private async writeSnapshot(): Promise<void> {
     await mkdir(dirname(this.filePath), { recursive: true })
     const all: VaultRecord[] = []
     // Snapshot from internal map via reflection-free helper

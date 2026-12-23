@@ -62,6 +62,7 @@ export class HivePasskeyVaultClient {
   private popup: Window | null = null
   private popupReadyPromise: Promise<Window> | null = null
   private readyResolve: ((win: Window) => void) | null = null
+  private closedPoll: ReturnType<typeof setInterval> | null = null
   private readonly pending = new Map<string, PendingCall>()
   private readonly boundOnMessage: (event: MessageEvent) => void
 
@@ -83,18 +84,36 @@ export class HivePasskeyVaultClient {
     if (typeof window !== 'undefined') {
       window.removeEventListener('message', this.boundOnMessage)
     }
+    this.rejectPending(new VaultClientError('CLIENT_DESTROYED', 'Vault client was destroyed.'))
+    this.closePopup()
+  }
+
+  private rejectPending(error: VaultClientError): void {
     for (const [id, call] of this.pending.entries()) {
       clearTimeout(call.timer)
-      call.reject(new VaultClientError('CLIENT_DESTROYED', 'Vault client was destroyed.'))
+      call.reject(error)
       this.pending.delete(id)
     }
-    this.closePopup()
+  }
+
+  /** Browsers fire no event when a cross-origin popup is closed, so its state has to be polled. */
+  private watchForClose(win: Window, onClosed: (error: VaultClientError) => void): void {
+    if (this.closedPoll) clearInterval(this.closedPoll)
+    this.closedPoll = setInterval(() => {
+      if (!win.closed) return
+      const error = new VaultClientError('POPUP_CLOSED', 'The vault window was closed.')
+      onClosed(error)
+      this.rejectPending(error)
+      this.closePopup()
+    }, 500)
   }
 
   closePopup(): void {
     if (this.popup && !this.popup.closed) {
       this.popup.close()
     }
+    if (this.closedPoll) clearInterval(this.closedPoll)
+    this.closedPoll = null
     this.popup = null
     this.popupReadyPromise = null
     this.readyResolve = null
@@ -122,8 +141,17 @@ export class HivePasskeyVaultClient {
       const handshakeTimer = setTimeout(() => {
         this.readyResolve = null
         this.popupReadyPromise = null
-        reject(new VaultClientError('HANDSHAKE_TIMEOUT', 'Timed out waiting for vault window to initialize.'))
+        reject(
+          new VaultClientError(
+            'HANDSHAKE_TIMEOUT',
+            `The vault window did not respond. Check that ${this.vaultOrigin} is running and lists ${window.location?.origin} in VITE_ALLOWED_ORIGINS.`
+          )
+        )
       }, 15_000)
+      this.watchForClose(win, error => {
+        clearTimeout(handshakeTimer)
+        reject(error)
+      })
 
       this.readyResolve = readyWin => {
         clearTimeout(handshakeTimer)

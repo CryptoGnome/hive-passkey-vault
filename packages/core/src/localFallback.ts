@@ -1,6 +1,6 @@
 import { bytesToUtf8, fromBase64Url, randomBytes, toBase64Url, utf8ToBytes } from './encoding.js'
 import { deriveHiveKeyBundle, normalizeHiveUsername } from './hiveKeys.js'
-import type { ActiveSecrets, EncryptedBlob, PostingSecrets } from './types.js'
+import type { EncryptedBlob, PostingSecrets } from './types.js'
 
 const DB_NAME = 'hive-passkey-vault-local-v1'
 const STORE_NAME = 'device-vaults'
@@ -12,7 +12,6 @@ interface LocalDeviceVaultEntry {
   // JS on this origin can encrypt/decrypt with it, but cannot export the raw key bytes.
   deviceKey: CryptoKey
   postingBlob: EncryptedBlob
-  activeBlob?: EncryptedBlob
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -73,14 +72,14 @@ async function idbDelete(username: string): Promise<void> {
 
 /**
  * Local-only fallback for devices/authenticators without WebAuthn PRF support.
- * Derives Hive keys locally from the master password and caches them encrypted under a
+ * Derives Hive keys locally from the master password and caches only posting and memo keys, encrypted under a
  * non-extractable WebCrypto AES-256-GCM key in IndexedDB on the isolated vault origin.
+ * The active key is never stored: without PRF nothing could tie its use to a passkey tap.
  * Nothing is uploaded to the server — zero password-wrapped blobs ever leave the browser.
  */
 export async function saveLocalFallbackFromMasterPassword(params: {
   username: string
   masterPassword: string
-  includeActive?: boolean
 }): Promise<{ username: string; postingPublicKey: string; activePublicKey: string }> {
   const cleanUser = normalizeHiveUsername(params.username)
   const bundle = deriveHiveKeyBundle(cleanUser, params.masterPassword)
@@ -101,21 +100,6 @@ export async function saveLocalFallbackFromMasterPassword(params: {
     utf8ToBytes(JSON.stringify(postingPayload))
   )
 
-  let activeBlob: EncryptedBlob | undefined
-  if (params.includeActive) {
-    const activeIv = randomBytes(12)
-    const activePayload: ActiveSecrets = { activeWif: bundle.privateKeys.active }
-    const activeCt = await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv: activeIv, additionalData: utf8ToBytes(`hpv:local:active:${cleanUser}`) },
-      deviceKey,
-      utf8ToBytes(JSON.stringify(activePayload))
-    )
-    activeBlob = {
-      iv: toBase64Url(activeIv),
-      ciphertext: toBase64Url(new Uint8Array(activeCt))
-    }
-  }
-
   await idbPut({
     username: cleanUser,
     updatedAt: new Date().toISOString(),
@@ -123,8 +107,7 @@ export async function saveLocalFallbackFromMasterPassword(params: {
     postingBlob: {
       iv: toBase64Url(postingIv),
       ciphertext: toBase64Url(new Uint8Array(postingCt))
-    },
-    activeBlob
+    }
   })
 
   return {
@@ -149,23 +132,6 @@ export async function loadLocalFallbackPostingSecrets(username: string): Promise
     fromBase64Url(entry.postingBlob.ciphertext)
   )
   return JSON.parse(bytesToUtf8(new Uint8Array(pt))) as PostingSecrets
-}
-
-export async function loadLocalFallbackActiveSecret(username: string): Promise<ActiveSecrets | null> {
-  const cleanUser = normalizeHiveUsername(username)
-  const entry = await idbGet(cleanUser)
-  if (!entry?.activeBlob) return null
-
-  const pt = await crypto.subtle.decrypt(
-    {
-      name: 'AES-GCM',
-      iv: fromBase64Url(entry.activeBlob.iv),
-      additionalData: utf8ToBytes(`hpv:local:active:${cleanUser}`)
-    },
-    entry.deviceKey,
-    fromBase64Url(entry.activeBlob.ciphertext)
-  )
-  return JSON.parse(bytesToUtf8(new Uint8Array(pt))) as ActiveSecrets
 }
 
 export async function clearLocalFallbackVault(username: string): Promise<void> {

@@ -1,4 +1,4 @@
-import { PrivateKey, Signature, Transaction, config as hiveTxConfig } from 'hive-tx'
+import { PrivateKey, Signature, Transaction, call, config as hiveTxConfig } from 'hive-tx'
 import { randomBytes, toBase64Url } from './encoding.js'
 import type { BroadcastResult, DerivedHiveKeyBundle, HiveKeyRole, HiveOperation } from './types.js'
 
@@ -110,6 +110,43 @@ export async function verifyChallengeSignature(
   }
 }
 
+export const DEFAULT_HIVE_RPC_NODES = ['https://api.hive.blog', 'https://api.deathwing.me']
+
+/** Runs `attempt` against each node in turn and returns the first success. */
+async function tryNodes<T>(rpcNodes: string[] | undefined, attempt: () => Promise<T>): Promise<T> {
+  let lastError: unknown = null
+  for (const node of rpcNodes?.length ? rpcNodes : DEFAULT_HIVE_RPC_NODES) {
+    try {
+      hiveTxConfig.node = node
+      return await attempt()
+    } catch (err) {
+      lastError = err
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError || 'Hive RPC request failed.'))
+}
+
+/**
+ * Reads the posting public keys that can sign for an account on their own.
+ * Returns null when the account does not exist; throws when no node answers.
+ */
+export async function fetchOnChainPostingKeys(username: string, rpcNodes?: string[]): Promise<string[] | null> {
+  const name = normalizeHiveUsername(username)
+  return tryNodes(rpcNodes, async () => {
+    const res = await call('condenser_api.get_accounts', [[name]])
+    if (!Array.isArray(res?.result)) {
+      throw new Error('Unexpected Hive RPC account response.')
+    }
+    const account = res.result.find((a: { name: string }) => a.name === name)
+    if (!account) return null
+    const { key_auths, weight_threshold } = account.posting as {
+      key_auths: Array<[string, number]>
+      weight_threshold: number
+    }
+    return key_auths.filter(([, weight]) => weight >= weight_threshold).map(([key]) => key)
+  })
+}
+
 export async function signAndBroadcastOperations(params: {
   operations: HiveOperation[]
   wif: string
@@ -121,33 +158,35 @@ export async function signAndBroadcastOperations(params: {
     throw new Error('At least one Hive operation is required.')
   }
 
-  const nodes = rpcNodes?.length ? rpcNodes : ['https://api.hive.blog', 'https://api.deathwing.me']
-  const privateKey = PrivateKey.fromString(wif)
-  let lastError: unknown = null
+  // Sign exactly once. A node can accept a transaction and still fail to answer, so every retry must
+  // resend the same signed transaction: the chain drops duplicates, but would run a re-signed copy again.
+  const trx = new Transaction()
+  await tryNodes(rpcNodes, () => trx.create(operations, expirationSeconds))
+  trx.sign(PrivateKey.fromString(wif))
+  const { txId } = trx.digest()
 
-  for (const node of nodes) {
-    try {
-      hiveTxConfig.node = node
-      const trx = new Transaction()
-      await trx.create(operations, expirationSeconds)
-      trx.sign(privateKey)
-      const res = await trx.broadcast()
+  let mayHaveBeenSent = false
+  try {
+    return await tryNodes(rpcNodes, async () => {
+      let res: Awaited<ReturnType<Transaction['broadcast']>>
+      try {
+        res = await trx.broadcast()
+      } catch (err) {
+        mayHaveBeenSent = true
+        throw err
+      }
       if ('error' in res && res.error) {
-        throw new Error(typeof res.error === 'string' ? res.error : JSON.stringify(res.error))
+        const { error } = res as { error: string | { message?: string } }
+        throw new Error(typeof error === 'string' ? error : (error.message ?? JSON.stringify(error)))
       }
-      if ('result' in res && res.result?.tx_id) {
-        return {
-          txId: res.result.tx_id,
-          status: res.result.status
-        }
-      }
-      throw new Error('Unexpected Hive RPC broadcast response.')
-    } catch (err) {
-      lastError = err
-    }
+      return { txId, status: 'result' in res ? res.result?.status : undefined }
+    })
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    throw new Error(
+      mayHaveBeenSent ? `${message} It may still have been sent: check transaction ${txId} before retrying.` : message
+    )
   }
-
-  throw lastError instanceof Error ? lastError : new Error(String(lastError || 'Hive broadcast failed.'))
 }
 
 export function randomChallengeToken(): string {

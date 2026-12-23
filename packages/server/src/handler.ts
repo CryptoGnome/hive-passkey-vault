@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import {
+  fetchOnChainPostingKeys,
   normalizeHiveUsername,
   verifyChallengeSignature,
   type VaultRecord
@@ -21,10 +22,16 @@ export interface VaultServerOptions {
   /** Simple per-IP rate limit per minute (default: 120; set 0 to disable) */
   rateLimitPerMinute?: number
   /**
-   * Optional hook to verify a username's on-chain Hive posting key before registration.
-   * Return the on-chain posting public key if the account already exists, or null if unclaimed.
+   * Read the client IP from X-Forwarded-For. Turn on only behind a proxy that sets that header itself;
+   * otherwise clients can invent an IP per request and avoid the rate limit (default: false)
    */
-  resolveOnChainPostingKey?: (username: string) => Promise<string | null>
+  trustProxy?: boolean
+  /**
+   * Looks up the posting public key(s) of a Hive account, or null if the account does not exist.
+   * Only the holder of one of these keys can write that account's vault.
+   * Default: ask the public Hive RPC nodes.
+   */
+  resolveOnChainPostingKey?: (username: string) => Promise<string | string[] | null>
 }
 
 interface StoredChallenge {
@@ -43,6 +50,11 @@ class SimpleRateLimiter {
   allow(ip: string): boolean {
     if (this.maxPerMinute <= 0) return true
     const now = Date.now()
+    if (this.hits.size >= 10_000) {
+      for (const [key, hit] of this.hits) {
+        if (now >= hit.resetAt) this.hits.delete(key)
+      }
+    }
     const entry = this.hits.get(ip)
     if (!entry || now >= entry.resetAt) {
       this.hits.set(ip, { count: 1, resetAt: now + 60_000 })
@@ -68,7 +80,16 @@ function sendJson(res: ServerResponse, status: number, body: unknown, corsOrigin
   res.end(JSON.stringify(body))
 }
 
-async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
+async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
+  // A body parser such as express.json() has already consumed the stream.
+  const parsed = (req as { body?: unknown }).body ?? (await parseJsonStream(req, maxBytes))
+  if (!parsed || typeof parsed !== 'object') {
+    throw new VaultValidationError('Request body must be a JSON object.')
+  }
+  return parsed as Record<string, unknown>
+}
+
+async function parseJsonStream(req: IncomingMessage, maxBytes: number): Promise<unknown> {
   const chunks: Buffer[] = []
   let total = 0
   for await (const chunk of req) {
@@ -84,6 +105,14 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unk
     return JSON.parse(Buffer.concat(chunks).toString('utf8'))
   } catch {
     throw new VaultValidationError('Invalid JSON body.')
+  }
+}
+
+function parseUsername(raw: string): string {
+  try {
+    return normalizeHiveUsername(decodeURIComponent(raw))
+  } catch {
+    throw new VaultValidationError('Invalid Hive username.')
   }
 }
 
@@ -106,7 +135,8 @@ export function createVaultHttpHandler(options: VaultServerOptions) {
     challengeTtlMs = 5 * 60 * 1000,
     maxBodyBytes = 32_768,
     rateLimitPerMinute = 120,
-    resolveOnChainPostingKey
+    trustProxy = false,
+    resolveOnChainPostingKey = fetchOnChainPostingKeys
   } = options
 
   const challenges = new Map<string, StoredChallenge>()
@@ -148,6 +178,31 @@ export function createVaultHttpHandler(options: VaultServerOptions) {
     return stored
   }
 
+  /**
+   * Decides whether the signer may store `record`. Returns the refusal, or null when allowed.
+   * The signature must come from the posting key inside the record, and that key must belong to the
+   * account: per the chain when the account exists, otherwise per the vault already stored.
+   */
+  async function refuseWrite(
+    record: VaultRecord,
+    existing: VaultRecord | null,
+    challenge: StoredChallenge,
+    signature: unknown
+  ): Promise<{ status: number; error: string } | null> {
+    if (typeof signature !== 'string') {
+      throw new VaultValidationError('Missing posting-key challenge signature.')
+    }
+    const key = record.publicKeys.posting
+    if (!(await verifyChallengeSignature(challenge.message, signature, key))) {
+      return { status: 401, error: 'Invalid Hive posting-key signature for challenge.' }
+    }
+    const owners = (await resolveOnChainPostingKey(record.username)) ?? existing?.publicKeys.posting
+    if (owners && !(Array.isArray(owners) ? owners : [owners]).includes(key)) {
+      return { status: 403, error: "Vault posting key does not match the Hive account's posting key." }
+    }
+    return null
+  }
+
   return async function handleVaultRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const corsOrigin = resolveCors(req)
     const method = (req.method ?? 'GET').toUpperCase()
@@ -168,7 +223,7 @@ export function createVaultHttpHandler(options: VaultServerOptions) {
     }
 
     const clientIp =
-      (typeof req.headers['x-forwarded-for'] === 'string'
+      (trustProxy && typeof req.headers['x-forwarded-for'] === 'string'
         ? req.headers['x-forwarded-for'].split(',')[0].trim()
         : undefined) ??
       req.socket.remoteAddress ??
@@ -179,22 +234,25 @@ export function createVaultHttpHandler(options: VaultServerOptions) {
       return
     }
 
-    const url = new URL(req.url ?? '/', 'http://vault.local')
-    // Normalize optional trailing slash
-    const pathname = url.pathname.replace(/\/+$/, '') || '/'
-
     try {
+      if (!URL.canParse(req.url ?? '/', 'http://vault.local')) {
+        throw new VaultValidationError('Invalid URL.')
+      }
+      const url = new URL(req.url ?? '/', 'http://vault.local')
+      // Normalize optional trailing slash
+      const pathname = url.pathname.replace(/\/+$/, '') || '/'
+
       if (method === 'GET' && pathname === '/health') {
         sendJson(res, 200, { ok: true, service: 'hive-passkey-vault-server' }, corsOrigin)
         return
       }
 
       if (method === 'POST' && pathname === '/challenges') {
-        const body = (await readJsonBody(req, maxBodyBytes)) as Record<string, unknown>
+        const body = await readJsonBody(req, maxBodyBytes)
         if (typeof body.username !== 'string') {
           throw new VaultValidationError('Missing username.')
         }
-        const username = normalizeHiveUsername(body.username)
+        const username = parseUsername(body.username)
         const action = body.action
         if (action !== 'register' && action !== 'update') {
           throw new VaultValidationError('action must be "register" or "update".')
@@ -209,40 +267,18 @@ export function createVaultHttpHandler(options: VaultServerOptions) {
       }
 
       if (method === 'POST' && pathname === '/vaults') {
-        const body = (await readJsonBody(req, maxBodyBytes)) as Record<string, unknown>
+        const body = await readJsonBody(req, maxBodyBytes)
         const record = sanitizeVaultRecord(body.record)
         const challenge = consumeChallenge(body.challengeNonce, record.username, 'register')
 
-        if (typeof body.signature !== 'string') {
-          throw new VaultValidationError('Missing posting-key challenge signature.')
-        }
-        const sigValid = await verifyChallengeSignature(
-          challenge.message,
-          body.signature,
-          record.publicKeys.posting
-        )
-        if (!sigValid) {
-          sendJson(res, 401, { error: 'Invalid Hive posting-key signature for challenge.' }, corsOrigin)
+        const refused = await refuseWrite(record, null, challenge, body.signature)
+        if (refused) {
+          sendJson(res, refused.status, { error: refused.error }, corsOrigin)
           return
         }
-
-        const existing = await store.getByUsername(record.username)
-        if (existing) {
+        if (await store.getByUsername(record.username)) {
           sendJson(res, 409, { error: `Vault already exists for @${record.username}. Use PUT to update.` }, corsOrigin)
           return
-        }
-
-        if (resolveOnChainPostingKey) {
-          const onChainPosting = await resolveOnChainPostingKey(record.username)
-          if (onChainPosting && onChainPosting !== record.publicKeys.posting) {
-            sendJson(
-              res,
-              403,
-              { error: 'Vault posting public key does not match on-chain Hive account posting authority.' },
-              corsOrigin
-            )
-            return
-          }
         }
 
         await store.save(record)
@@ -252,7 +288,7 @@ export function createVaultHttpHandler(options: VaultServerOptions) {
 
       const credMatch = pathname.match(/^\/vaults\/by-credential\/([^/]+)$/)
       if (method === 'GET' && credMatch) {
-        const credId = decodeURIComponent(credMatch[1])
+        const credId = credMatch[1] // base64url, so never percent-encoded
         const record = await store.getByCredentialId(credId)
         if (!record) {
           sendJson(res, 404, { error: 'Vault not found.' }, corsOrigin)
@@ -264,7 +300,7 @@ export function createVaultHttpHandler(options: VaultServerOptions) {
 
       const userMatch = pathname.match(/^\/vaults\/([^/]+)$/)
       if (userMatch) {
-        const username = normalizeHiveUsername(decodeURIComponent(userMatch[1]))
+        const username = parseUsername(userMatch[1])
 
         if (method === 'GET') {
           const record = await store.getByUsername(username)
@@ -277,7 +313,7 @@ export function createVaultHttpHandler(options: VaultServerOptions) {
         }
 
         if (method === 'PUT') {
-          const body = (await readJsonBody(req, maxBodyBytes)) as Record<string, unknown>
+          const body = await readJsonBody(req, maxBodyBytes)
           const record: VaultRecord = sanitizeVaultRecord(body.record)
           if (record.username !== username) {
             throw new VaultValidationError('URL username does not match record.username.')
@@ -288,17 +324,9 @@ export function createVaultHttpHandler(options: VaultServerOptions) {
             return
           }
           const challenge = consumeChallenge(body.challengeNonce, username, 'update')
-          if (typeof body.signature !== 'string') {
-            throw new VaultValidationError('Missing posting-key challenge signature.')
-          }
-          // Must prove possession of the EXISTING vault's posting key (or re-derived from master password)
-          const sigValid = await verifyChallengeSignature(
-            challenge.message,
-            body.signature,
-            existing.publicKeys.posting
-          )
-          if (!sigValid) {
-            sendJson(res, 401, { error: 'Invalid Hive posting-key signature for update challenge.' }, corsOrigin)
+          const refused = await refuseWrite(record, existing, challenge, body.signature)
+          if (refused) {
+            sendJson(res, refused.status, { error: refused.error }, corsOrigin)
             return
           }
 
@@ -314,12 +342,13 @@ export function createVaultHttpHandler(options: VaultServerOptions) {
         sendJson(res, err.status, { error: err.message }, corsOrigin)
         return
       }
-      const message = err instanceof Error ? err.message : 'Internal server error.'
+      const message = err instanceof Error ? err.message : ''
       if (/already linked/i.test(message)) {
         sendJson(res, 409, { error: message }, corsOrigin)
         return
       }
-      sendJson(res, 500, { error: message }, corsOrigin)
+      console.error('hive-passkey-vault:', err)
+      sendJson(res, 500, { error: 'Internal server error.' }, corsOrigin)
     }
   }
 }

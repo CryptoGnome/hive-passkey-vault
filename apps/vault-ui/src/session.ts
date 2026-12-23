@@ -18,11 +18,24 @@ export interface ActiveSession {
  */
 export class VaultSessionManager {
   private session: ActiveSession | null = null
+  private idleTimer: ReturnType<typeof setTimeout> | undefined
 
-  constructor(private readonly idleTimeoutMs: number) {}
+  constructor(
+    private readonly idleTimeoutMs: number,
+    private readonly onIdle: () => void
+  ) {}
 
   set(session: Omit<ActiveSession, 'lastActiveAt'>): void {
     this.session = { ...session, lastActiveAt: Date.now() }
+    this.restartIdleTimer()
+  }
+
+  private restartIdleTimer(): void {
+    clearTimeout(this.idleTimer)
+    this.idleTimer = setTimeout(() => {
+      this.clear()
+      this.onIdle()
+    }, this.idleTimeoutMs)
   }
 
   get(): ActiveSession | null {
@@ -32,10 +45,12 @@ export class VaultSessionManager {
       return null
     }
     this.session.lastActiveAt = Date.now()
+    this.restartIdleTimer()
     return this.session
   }
 
   clear(): void {
+    clearTimeout(this.idleTimer)
     this.session = null
   }
 }

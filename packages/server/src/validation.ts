@@ -60,9 +60,9 @@ export function sanitizePrfSlot(raw: unknown, index: number): PrfKeySlot {
 
   return {
     credentialId,
-    label,
+    ...(label && { label }),
     createdAt: typeof s.createdAt === 'string' ? s.createdAt.slice(0, 40) : new Date().toISOString(),
-    transports,
+    ...(transports && { transports }),
     prfSalt,
     prfFingerprint: s.prfFingerprint,
     wrappedPostingDek: sanitizeBlob(s.wrappedPostingDek, `prfSlots[${index}].wrappedPostingDek`, 256),
@@ -85,7 +85,12 @@ export function sanitizeVaultRecord(raw: unknown): VaultRecord {
   if (typeof r.username !== 'string') {
     throw new VaultValidationError('Missing username.')
   }
-  const username = normalizeHiveUsername(r.username)
+  let username: string
+  try {
+    username = normalizeHiveUsername(r.username)
+  } catch {
+    throw new VaultValidationError('Invalid Hive username.')
+  }
 
   if (!r.publicKeys || typeof r.publicKeys !== 'object') {
     throw new VaultValidationError('Missing publicKeys.')
