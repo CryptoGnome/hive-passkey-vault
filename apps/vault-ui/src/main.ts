@@ -29,15 +29,18 @@ import {
   sealVaultWithPrf,
   signAndBroadcastOperations,
   signChallengeWithWif,
+  toBase64Url,
   unsealActiveSecret,
-  unsealPostingSecrets
+  unsealPostingSecrets,
+  type DerivedHiveKeyBundle,
+  type VaultRecord
 } from '@hive-passkey-vault/core'
 import { isAllowedParentOrigin, loadVaultConfig } from './config.js'
 import { VaultSessionManager } from './session.js'
 import { createVaultStorage } from './storage.js'
 
 const config = loadVaultConfig()
-const storage = createVaultStorage(config.vaultApiUrl)
+const storage = createVaultStorage(config)
 const sessions = new VaultSessionManager(config.sessionIdleMs, () => {
   if (!flowOpen) renderIdleScreen('Locked after being idle.')
 })
@@ -103,6 +106,38 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node
 }
 
+/** Creates a passkey and seals the keys with it. `record` is null when the device has no PRF support. */
+async function enrollPasskey(
+  bundle: DerivedHiveKeyBundle
+): Promise<{ credentialId: string; record: VaultRecord | null }> {
+  const includeActive = config.allowActiveSigning
+  const reg = await registerPasskeyWithPrf({ username: bundle.username, rpName: config.appName, includeActive })
+  let { prfOutput, activePrfOutput } = reg
+  if ((!prfOutput || (includeActive && !activePrfOutput)) && reg.prfEnabledAtCreate !== false) {
+    // Some passkey providers only return PRF secrets when signing in, not when creating the passkey.
+    const { credentialId } = reg
+    const slot = { credentialId, prfSalt: toBase64Url(reg.prfSalt), activePrfSalt: toBase64Url(reg.activePrfSalt) }
+    ;({ prfOutput, activePrfOutput } = await authenticateWithPrf({
+      slots: [slot],
+      role: includeActive ? 'both' : 'posting'
+    }))
+  }
+  if (!prfOutput) return { credentialId: reg.credentialId, record: null }
+
+  const record = await sealVaultWithPrf({
+    username: bundle.username,
+    postingWif: bundle.privateKeys.posting,
+    memoWif: bundle.privateKeys.memo,
+    activeWif: bundle.privateKeys.active,
+    credentialId: reg.credentialId,
+    prfSalt: reg.prfSalt,
+    prfOutput,
+    activePrf: activePrfOutput ? { salt: reg.activePrfSalt, output: activePrfOutput } : undefined,
+    transports: reg.transports
+  })
+  return { credentialId: reg.credentialId, record }
+}
+
 function renderShell(content: HTMLElement): void {
   const active = sessions.get()
   const header = el('header', { className: 'vault-head' }, [
@@ -121,7 +156,7 @@ function renderShell(content: HTMLElement): void {
     }),
     el('span', {
       className: 'badge',
-      text: config.vaultApiUrl ? 'Storage: Vault API' : 'Storage: Local demo'
+      text: { hive: 'Storage: Hive', api: 'Storage: Vault API', local: 'Storage: Local demo' }[config.storage]
     })
   ])
 
@@ -291,33 +326,14 @@ function renderBackupConfirmation(
     enrollBtn.textContent = 'Waiting for passkey...'
 
     try {
-      const reg = await registerPasskeyWithPrf({
-        username: bundle.username,
-        rpName: config.appName
-      })
+      const { credentialId, record } = await enrollPasskey(bundle)
 
-      let prfOutput = reg.prfOutput
-      if (!prfOutput && reg.prfEnabledAtCreate !== false) {
-        // Immediate fallback get() for authenticators that only return PRF on assertion.
-        const assertion = await authenticateWithPrf({
-          prfSalt: reg.prfSalt,
-          credentialId: reg.credentialId
-        })
-        prfOutput = assertion.prfOutput
-      }
-
-      if (prfOutput) {
-        const record = await sealVaultWithPrf({
-          username: bundle.username,
-          postingWif: bundle.privateKeys.posting,
-          memoWif: bundle.privateKeys.memo,
-          activeWif: bundle.privateKeys.active,
-          credentialId: reg.credentialId,
-          prfSalt: reg.prfSalt,
-          prfOutput,
-          transports: reg.transports
-        })
-        await storage.registerRecord(record, bundle.privateKeys.posting)
+      if (record) {
+        const jsonMetadata =
+          (await storage.registerRecord(record, {
+            postingWif: bundle.privateKeys.posting,
+            activeWif: bundle.privateKeys.active
+          })) || undefined
 
         sessions.set({
           username: bundle.username,
@@ -326,17 +342,21 @@ function renderBackupConfirmation(
             postingWif: bundle.privateKeys.posting,
             memoWif: bundle.privateKeys.memo
           },
-          credentialId: reg.credentialId,
+          credentialId,
           record,
           usedPrf: true
         })
 
-        renderIdleScreen(`Vault sealed with passkey PRF for @${bundle.username}.`)
+        renderIdleScreen(
+          `Vault sealed with passkey PRF for @${bundle.username}.` +
+            (jsonMetadata ? ' It is saved on Hive when the app creates your account.' : '')
+        )
         resolve({
           username: bundle.username,
           publicKeys: bundle.publicKeys,
-          credentialId: reg.credentialId,
-          usedPrf: true
+          credentialId,
+          usedPrf: true,
+          jsonMetadata
         })
       } else {
         // Non-PRF device: store encrypted locally in IndexedDB only — never upload password blobs to server.
@@ -361,7 +381,7 @@ function renderBackupConfirmation(
         resolve({
           username: bundle.username,
           publicKeys: bundle.publicKeys,
-          credentialId: reg.credentialId,
+          credentialId,
           usedPrf: false
         })
       }
@@ -417,7 +437,12 @@ function runLoginFlow(params: LoginParams): Promise<LoginResult> {
         const username = normalizeHiveUsername(userInput.value)
         const record = await storage.getByUsername(username)
         if (!record || !record.prfSlots.length) {
-          throw new Error(`No passkey vault found for @${username}.`)
+          throw new Error(
+            `No passkey vault found for @${username}. If the account is yours, use Recover / Enroll New Passkey.`
+          )
+        }
+        if (record.version !== 2) {
+          throw new Error('This vault uses an older format. Use Recover / Enroll New Passkey to set it up again.')
         }
         const assertion = await authenticateWithPrf({ slots: record.prfSlots })
         if (!assertion.prfOutput) {
@@ -597,21 +622,9 @@ function runRecoveryFlow(): Promise<string> {
         await assertKeyBelongsTo(username, bundle.publicKeys.posting)
         const existing = await storage.getByUsername(username)
 
-        const reg = await registerPasskeyWithPrf({
-          username,
-          rpName: config.appName
-        })
+        const { credentialId, record: freshRecord } = await enrollPasskey(bundle)
 
-        let prfOutput = reg.prfOutput
-        if (!prfOutput && reg.prfEnabledAtCreate !== false) {
-          const assertion = await authenticateWithPrf({
-            prfSalt: reg.prfSalt,
-            credentialId: reg.credentialId
-          })
-          prfOutput = assertion.prfOutput
-        }
-
-        if (!prfOutput) {
+        if (!freshRecord) {
           await saveLocalFallbackFromMasterPassword({
             username,
             masterPassword: bundle.masterPassword
@@ -631,22 +644,8 @@ function runRecoveryFlow(): Promise<string> {
           return
         }
 
-        const freshRecord = await sealVaultWithPrf({
-          username,
-          postingWif: bundle.privateKeys.posting,
-          memoWif: bundle.privateKeys.memo,
-          activeWif: bundle.privateKeys.active,
-          credentialId: reg.credentialId,
-          prfSalt: reg.prfSalt,
-          prfOutput,
-          transports: reg.transports
-        })
-
-        if (existing) {
-          await storage.updateRecord(freshRecord, bundle.privateKeys.posting)
-        } else {
-          await storage.registerRecord(freshRecord, bundle.privateKeys.posting)
-        }
+        const keys = { postingWif: bundle.privateKeys.posting, activeWif: bundle.privateKeys.active }
+        await (existing ? storage.updateRecord(freshRecord, keys) : storage.registerRecord(freshRecord, keys))
 
         sessions.set({
           username,
@@ -655,7 +654,7 @@ function runRecoveryFlow(): Promise<string> {
             postingWif: bundle.privateKeys.posting,
             memoWif: bundle.privateKeys.memo
           },
-          credentialId: reg.credentialId,
+          credentialId,
           record: freshRecord,
           usedPrf: true
         })
@@ -695,11 +694,13 @@ function confirmAndSignActiveOp(
     )
   }
   const unlocked = sessions.get()
-  if (unlocked && !unlocked.usedPrf && unlocked.username === params.username) {
+  if (unlocked && !unlocked.record?.activeBlob && unlocked.username === params.username) {
     return Promise.reject(
       new VaultFlowError(
         'ACTIVE_UNAVAILABLE',
-        'This device has no passkey PRF support, so it can only sign posting operations.'
+        unlocked.usedPrf
+          ? 'This vault was set up without the active key. Use Recover / Enroll New Passkey to add it.'
+          : 'This device has no passkey PRF support, so it can only sign posting operations.'
       )
     )
   }
@@ -732,15 +733,15 @@ function confirmAndSignActiveOp(
         if (!record) {
           throw new Error(`No active key available for @${cleanUser}.`)
         }
-        const assertion = await authenticateWithPrf({ slots: record.prfSlots })
-        if (!assertion.prfOutput) {
+        const assertion = await authenticateWithPrf({ slots: record.prfSlots, role: 'active' })
+        if (!assertion.activePrfOutput) {
           throw new Error('Passkey did not return PRF output for active-key unwrap.')
         }
         // Never keep activeWif in session state.
         const { activeWif } = await unsealActiveSecret({
           record,
           credentialId: assertion.credentialId,
-          prfOutput: assertion.prfOutput
+          activePrfOutput: assertion.activePrfOutput
         })
 
         const broadcastRes = await signAndBroadcastOperations({

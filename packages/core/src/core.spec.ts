@@ -41,6 +41,7 @@ describe('@hive-passkey-vault/core', () => {
     const credentialId = core.toBase64Url(core.randomBytes(32))
     const prfSalt = core.randomBytes(32)
     const prfOutput = core.randomBytes(32)
+    const activePrf = { salt: core.randomBytes(32), output: core.randomBytes(32) }
 
     const record = await core.sealVaultWithPrf({
       username: bundle.username,
@@ -50,6 +51,7 @@ describe('@hive-passkey-vault/core', () => {
       credentialId,
       prfSalt,
       prfOutput,
+      activePrf,
       label: 'iPhone 16'
     })
 
@@ -69,10 +71,12 @@ describe('@hive-passkey-vault/core', () => {
     })
 
     // Unseal active independently
-    const active = await core.unsealActiveSecret({ record, credentialId, prfOutput })
+    const active = await core.unsealActiveSecret({ record, credentialId, activePrfOutput: activePrf.output })
     expect(active).toEqual({
       activeWif: bundle.privateKeys.active
     })
+    // The secret released at login does not open the active key.
+    await expect(core.unsealActiveSecret({ record, credentialId, activePrfOutput: prfOutput })).rejects.toThrow()
   })
 
   it('supports enrolling a second passkey slot and removing the first without re-encrypting blobs', async () => {
@@ -82,6 +86,7 @@ describe('@hive-passkey-vault/core', () => {
     const cred1 = core.toBase64Url(core.randomBytes(32))
     const salt1 = core.randomBytes(32)
     const prf1 = core.randomBytes(32)
+    const activePrf1 = { salt: core.randomBytes(32), output: core.randomBytes(32) }
 
     const record1 = await core.sealVaultWithPrf({
       username: bundle.username,
@@ -91,20 +96,24 @@ describe('@hive-passkey-vault/core', () => {
       credentialId: cred1,
       prfSalt: salt1,
       prfOutput: prf1,
+      activePrf: activePrf1,
       label: 'iCloud'
     })
 
     const cred2 = core.toBase64Url(core.randomBytes(32))
     const salt2 = core.randomBytes(32)
     const prf2 = core.randomBytes(32)
+    const activePrf2 = { salt: core.randomBytes(32), output: core.randomBytes(32) }
 
     const record2 = await core.addPasskeySlot({
       record: record1,
       existingCredentialId: cred1,
       existingPrfOutput: prf1,
+      existingActivePrfOutput: activePrf1.output,
       newCredentialId: cred2,
       newPrfSalt: salt2,
       newPrfOutput: prf2,
+      newActivePrf: activePrf2,
       newLabel: 'YubiKey'
     })
 
@@ -114,7 +123,11 @@ describe('@hive-passkey-vault/core', () => {
 
     // Unlock using passkey 2
     const posting = await core.unsealPostingSecrets({ record: record2, credentialId: cred2, prfOutput: prf2 })
-    const active = await core.unsealActiveSecret({ record: record2, credentialId: cred2, prfOutput: prf2 })
+    const active = await core.unsealActiveSecret({
+      record: record2,
+      credentialId: cred2,
+      activePrfOutput: activePrf2.output
+    })
     expect(posting.postingWif).toBe(bundle.privateKeys.posting)
     expect(active.activeWif).toBe(bundle.privateKeys.active)
 
@@ -138,7 +151,8 @@ describe('@hive-passkey-vault/core', () => {
       activeWif: bundle.privateKeys.active,
       credentialId: credId,
       prfSalt,
-      prfOutput
+      prfOutput,
+      activePrf: { salt: prfSalt, output: prfOutput }
     })
 
     // Wrong PRF secret
@@ -147,7 +161,7 @@ describe('@hive-passkey-vault/core', () => {
       core.unsealPostingSecrets({ record, credentialId: credId, prfOutput: wrongPrf })
     ).rejects.toThrow()
     await expect(
-      core.unsealActiveSecret({ record, credentialId: credId, prfOutput: wrongPrf })
+      core.unsealActiveSecret({ record, credentialId: credId, activePrfOutput: wrongPrf })
     ).rejects.toThrow()
 
     // Tampered username (breaks AAD on DEK and blob)
@@ -164,7 +178,7 @@ describe('@hive-passkey-vault/core', () => {
       core.unsealActiveSecret({
         record: { ...record, activeBlob: record.postingBlob },
         credentialId: credId,
-        prfOutput
+        activePrfOutput: prfOutput
       })
     ).rejects.toThrow()
   })

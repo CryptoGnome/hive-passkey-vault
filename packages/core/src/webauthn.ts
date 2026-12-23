@@ -16,12 +16,14 @@ interface PrfExtensionOutput {
 function extractPrfOutput(credential: PublicKeyCredential): {
   enabled: boolean | null
   first: Uint8Array | null
+  second: Uint8Array | null
 } {
   const ext = credential.getClientExtensionResults() as Record<string, unknown>
   const prf = ext?.prf as PrfExtensionOutput | undefined
   const enabled = typeof prf?.enabled === 'boolean' ? prf.enabled : null
   const first = prf?.results?.first ? toUint8Array(prf.results.first) : null
-  return { enabled, first }
+  const second = prf?.results?.second ? toUint8Array(prf.results.second) : null
+  return { enabled, first, second }
 }
 
 export async function detectWebAuthnCapabilities(): Promise<WebAuthnCapabilities> {
@@ -70,6 +72,8 @@ export async function registerPasskeyWithPrf(params: {
   rpId?: string
   challenge?: Uint8Array
   prfSalt?: Uint8Array
+  /** Also evaluate the secret for the active key. */
+  includeActive?: boolean
 }): Promise<PasskeyRegistrationResult> {
   if (typeof window === 'undefined' || !window.PublicKeyCredential) {
     throw new Error('WebAuthn is not available in this browser.')
@@ -78,6 +82,7 @@ export async function registerPasskeyWithPrf(params: {
   const rpId = params.rpId ?? window.location.hostname
   const prfSalt = params.prfSalt ? asBufferBytes(params.prfSalt) : randomBytes(32)
   const challenge = params.challenge ? asBufferBytes(params.challenge) : randomBytes(32)
+  const activePrfSalt = randomBytes(32)
   const userId = randomBytes(16)
 
   const publicKey: PublicKeyCredentialCreationOptions = {
@@ -105,7 +110,8 @@ export async function registerPasskeyWithPrf(params: {
     extensions: {
       prf: {
         eval: {
-          first: prfSalt
+          first: prfSalt,
+          ...(params.includeActive && { second: activePrfSalt })
         }
       }
     } as AuthenticationExtensionsClientInputs
@@ -131,19 +137,23 @@ export async function registerPasskeyWithPrf(params: {
     authenticatorAttachment: cred.authenticatorAttachment ?? null,
     prfEnabledAtCreate: prf.enabled,
     prfSalt,
-    prfOutput: prf.first
+    prfOutput: prf.first,
+    activePrfSalt,
+    activePrfOutput: prf.second
   }
 }
 
 /**
  * Asks for a passkey and evaluates its PRF. Pass `slots` to accept any passkey enrolled in a vault,
- * each with its own salt; the result says which one the user picked.
+ * each with its own salts; the result says which one the user picked. `role` chooses which secret the
+ * tap releases: posting (default), active, or both when enrolling.
  */
 export async function authenticateWithPrf(params: {
   prfSalt?: Uint8Array
   rpId?: string
   credentialId?: string
-  slots?: Array<{ credentialId: string; prfSalt: string; transports?: string[] }>
+  slots?: Array<{ credentialId: string; prfSalt: string; activePrfSalt?: string; transports?: string[] }>
+  role?: 'posting' | 'active' | 'both'
   challenge?: Uint8Array
 }): Promise<PasskeyAssertionResult> {
   if (typeof window === 'undefined' || !window.PublicKeyCredential) {
@@ -151,11 +161,16 @@ export async function authenticateWithPrf(params: {
   }
 
   const rpId = params.rpId ?? window.location.hostname
-  const slots =
+  const role = params.role ?? 'posting'
+  const allSlots: NonNullable<typeof params.slots> =
     params.slots ??
     (params.credentialId && params.prfSalt
       ? [{ credentialId: params.credentialId, prfSalt: toBase64Url(params.prfSalt) }]
       : [])
+  const slots = role === 'posting' ? allSlots : allSlots.filter(slot => slot.activePrfSalt)
+  if (role !== 'posting' && !slots.length) {
+    throw new Error('This vault does not hold the active key.')
+  }
   if (!slots.length && !params.prfSalt) {
     throw new Error('Either slots or prfSalt is required.')
   }
@@ -175,7 +190,13 @@ export async function authenticateWithPrf(params: {
     publicKey.extensions = {
       prf: {
         evalByCredential: Object.fromEntries(
-          slots.map(slot => [slot.credentialId, { first: fromBase64Url(slot.prfSalt) }])
+          slots.map(slot => [
+            slot.credentialId,
+            {
+              first: fromBase64Url(role === 'active' ? slot.activePrfSalt! : slot.prfSalt),
+              ...(role === 'both' && { second: fromBase64Url(slot.activePrfSalt!) })
+            }
+          ])
         )
       }
     } as AuthenticationExtensionsClientInputs
@@ -198,6 +219,7 @@ export async function authenticateWithPrf(params: {
   const prf = extractPrfOutput(assertion)
   return {
     credentialId: toBase64Url(toUint8Array(assertion.rawId)),
-    prfOutput: prf.first
+    prfOutput: role === 'active' ? null : prf.first,
+    activePrfOutput: role === 'active' ? prf.first : prf.second
   }
 }

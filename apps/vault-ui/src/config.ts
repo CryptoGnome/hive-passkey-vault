@@ -1,11 +1,15 @@
 import { DEFAULT_HIVE_RPC_NODES } from '@hive-passkey-vault/core'
 
+/** hive: the account's own json_metadata. api: @hive-passkey-vault/server. local: this browser only, for demos. */
+export type VaultStorageKind = 'hive' | 'api' | 'local'
+
 export interface VaultUiConfig {
   appName: string
   allowedOrigins: string[]
   allowActiveSigning: boolean
   rpcNodes: string[]
   vaultApiUrl: string | null
+  storage: VaultStorageKind
   sessionIdleMs: number
 }
 
@@ -19,6 +23,7 @@ function parseCsv(value: string | undefined, fallback: string[]): string[] {
 
 export function loadVaultConfig(): VaultUiConfig {
   const env = import.meta.env
+  const vaultApiUrl = env.VITE_VAULT_API_URL?.trim() || null
   return {
     appName: env.VITE_VAULT_APP_NAME?.trim() || 'Hive Passkey Vault',
     allowedOrigins: parseCsv(env.VITE_ALLOWED_ORIGINS, [
@@ -27,7 +32,8 @@ export function loadVaultConfig(): VaultUiConfig {
     ]),
     allowActiveSigning: env.VITE_ALLOW_ACTIVE_SIGNING === 'true',
     rpcNodes: parseCsv(env.VITE_HIVE_RPC_NODES, DEFAULT_HIVE_RPC_NODES),
-    vaultApiUrl: env.VITE_VAULT_API_URL?.trim() || null,
+    vaultApiUrl,
+    storage: env.VITE_VAULT_STORAGE === 'local' ? 'local' : vaultApiUrl ? 'api' : 'hive',
     sessionIdleMs: 30 * 60 * 1000
   }
 }

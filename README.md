@@ -69,7 +69,7 @@ await vault.broadcastCustomJson({
 })
 ```
 
-`signup` returns public keys only; your backend creates the Hive account with them. [`examples/basic`](./examples/basic) is a complete page you can copy from.
+`signup` returns public keys and `jsonMetadata`. Your backend creates the Hive account with those keys and **exactly that `json_metadata`**: it is the encrypted vault, and passkey login does not work without it. [`examples/basic`](./examples/basic) is a complete page you can copy from.
 
 Rejected calls throw a `VaultClientError` with a `code`:
 
@@ -105,11 +105,8 @@ pnpm install
 pnpm -r build
 pnpm -r test
 
-# Run the standalone ciphertext API (http://127.0.0.1:4188)
-pnpm dev:server
-
-# Run the isolated vault UI (http://localhost:5188)
-VITE_VAULT_API_URL=http://127.0.0.1:4188 pnpm dev:vault
+# Run the isolated vault UI (http://localhost:5188), keeping records in this browser only
+VITE_VAULT_STORAGE=local pnpm dev:vault
 
 # Run the example app (http://localhost:5173)
 pnpm dev:example
@@ -120,7 +117,7 @@ Use `localhost`, not `127.0.0.1`, in the browser: passkeys do not work on IP add
 ### 3. Test
 
 ```bash
-pnpm test:e2e         # whole flow in Chromium: virtual passkey, real API, fake Hive node that checks signatures
+pnpm test:e2e         # whole flow in Chromium: virtual passkey, Hive and API storage, fake Hive node that checks signatures
 pnpm check:consumer   # installs the packed packages into an empty project and uses them there
 ```
 
@@ -146,7 +143,7 @@ WebAuthn passkeys use P-256 and cannot sign Hive secp256k1 transactions directly
 ```mermaid
 flowchart LR
   PK["Passkey (iCloud / Google / 1Password / Hello)"]
-  DB["Vault API / DB (Ciphertext ONLY)"]
+  DB["Hive account metadata or Vault API (Ciphertext ONLY)"]
   APP["Your App (yourapp.com — NEVER sees keys)"]
 
   subgraph Vault["vault.yourapp.com (Isolated Origin, Strict CSP)"]
@@ -164,15 +161,31 @@ flowchart LR
   Vault -- "Signed tx / txId" --> APP
 ```
 
-- **PRF-only ciphertext on the server:** Servers store only AES-256-GCM ciphertext locked behind 256-bit random PRF secrets — zero password-wrapped blobs, zero owner keys, zero master passwords.
+- **PRF-only ciphertext in storage:** Hive or your API holds only AES-256-GCM ciphertext locked behind 256-bit random PRF secrets — zero password-wrapped blobs, zero owner keys, zero master passwords.
 - **Non-PRF fallback:** On older browsers/providers without PRF, keys are re-derived locally from the Hive master password and cached under a **non-extractable** WebCrypto key in IndexedDB on the vault origin only.
-- **No DB-leak key compromise:** Even a complete database dump yields only uncrackable PRF-wrapped ciphertext and public metadata. See [SECURITY.md](./SECURITY.md) for the full threat model.
+- **Public storage by design:** Anyone reading the stored records gets only PRF-wrapped ciphertext and public metadata. See [SECURITY.md](./SECURITY.md) for the full threat model.
+
+---
+
+## Where the encrypted vault is stored
+
+| | Hive (default) | Vault API |
+|---|---|---|
+| Vault server to run | None | [`packages/server`](./packages/server) |
+| Where | The account's own `json_metadata`, under `hive_passkey_vault.<vault hostname>` | Your database |
+| Who can change it | The account's active key | The account's posting key |
+| Deleting it | Not possible: old versions stay in the chain's history | Possible |
+| Turned on by | Nothing to set | `VITE_VAULT_API_URL` |
+
+With Hive storage you still need static hosting for the vault page and something that creates accounts for new players. Importing or recovering an account updates `json_metadata` on Hive, which costs the account some Resource Credits.
+
+Set `VITE_ALLOW_ACTIVE_SIGNING=true` **before** your first users if your app needs transfers, token trades or staking. The active key is only stored for vaults created while it is on; others have to use **Recover / Enroll New Passkey** with their master password to add it.
 
 ---
 
 ## Self-Hosting
 
-Deploy [`apps/vault-ui`](./apps/vault-ui) as a static site on its own dedicated subdomain (e.g. `vault.yourapp.com`) with its own deploy pipeline, and either run [`packages/server`](./packages/server) standalone or mount `createVaultHttpHandler` inside your existing Node/Express backend using `MongoVaultStore` (call its `ensureIndexes()` once at startup).
+Deploy [`apps/vault-ui`](./apps/vault-ui) as a static site on its own dedicated subdomain (e.g. `vault.yourapp.com`) with its own deploy pipeline. That is all Hive storage needs. To use the API instead, either run [`packages/server`](./packages/server) standalone or mount `createVaultHttpHandler` inside your existing Node/Express backend using `MongoVaultStore` (call its `ensureIndexes()` once at startup).
 
 - Send the headers in [`apps/vault-ui/public/_headers`](./apps/vault-ui/public/_headers) with the vault page. Netlify and Cloudflare Pages read that file; on other hosts set them yourself. Do not add `Cross-Origin-Opener-Policy: same-origin`, which cuts the popup off from your app.
 - Run one API process. Pending challenges and rate limits are held in memory.
@@ -184,9 +197,10 @@ Deploy [`apps/vault-ui`](./apps/vault-ui) as a static site on its own dedicated 
 |---|---|---|
 | `VITE_VAULT_APP_NAME` | `Hive Passkey Vault` | App name shown in passkey and approval prompts |
 | `VITE_ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated parent app origins allowed to send `postMessage` requests. Always set this in production: a listed origin can sign posting operations without a prompt while the vault is unlocked |
-| `VITE_ALLOW_ACTIVE_SIGNING` | `false` | Set `true` to allow active-key ops (always requires fresh passkey tap + approval UI) |
+| `VITE_ALLOW_ACTIVE_SIGNING` | `false` | Set `true` to store the encrypted active key and allow active-key ops (always requires fresh passkey tap + approval UI) |
 | `VITE_HIVE_RPC_NODES` | `https://api.hive.blog,https://api.deathwing.me` | Comma-separated Hive L1 RPC endpoints |
-| `VITE_VAULT_API_URL` | *(empty = local demo store)* | Base URL of your ciphertext API (e.g. `https://api.yourapp.com/vault`) |
+| `VITE_VAULT_API_URL` | *(empty = store on Hive)* | Base URL of your ciphertext API (e.g. `https://api.yourapp.com/vault`) |
+| `VITE_VAULT_STORAGE` | *(empty)* | Set `local` to keep records in this browser only, for local development |
 
 ### `packages/server` standalone env vars
 

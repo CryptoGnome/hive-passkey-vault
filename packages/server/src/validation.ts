@@ -2,7 +2,6 @@ import type { EncryptedBlob, PrfKeySlot, VaultRecord } from '@hive-passkey-vault
 import { normalizeHiveUsername } from '@hive-passkey-vault/core'
 
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/
-const HEX16_RE = /^[0-9a-f]{16}$/
 const HIVE_PUBKEY_RE = /^STM[1-9A-HJ-NP-Za-km-z]{45,55}$/
 
 export class VaultValidationError extends Error {
@@ -31,16 +30,13 @@ function sanitizeBlob(raw: unknown, field: string, maxCiphertextLen: number): En
   }
 }
 
-export function sanitizePrfSlot(raw: unknown, index: number): PrfKeySlot {
+export function sanitizePrfSlot(raw: unknown, index: number, hasActive: boolean): PrfKeySlot {
   if (!raw || typeof raw !== 'object') {
     throw new VaultValidationError(`Invalid prfSlots[${index}].`)
   }
   const s = raw as Record<string, unknown>
   const credentialId = assertBase64Url(s.credentialId, `prfSlots[${index}].credentialId`, 16, 256)
   const prfSalt = assertBase64Url(s.prfSalt, `prfSlots[${index}].prfSalt`, 20, 96)
-  if (typeof s.prfFingerprint !== 'string' || !HEX16_RE.test(s.prfFingerprint)) {
-    throw new VaultValidationError(`Invalid prfSlots[${index}].prfFingerprint.`)
-  }
 
   let label: string | undefined
   if (s.label !== undefined) {
@@ -64,9 +60,11 @@ export function sanitizePrfSlot(raw: unknown, index: number): PrfKeySlot {
     createdAt: typeof s.createdAt === 'string' ? s.createdAt.slice(0, 40) : new Date().toISOString(),
     ...(transports && { transports }),
     prfSalt,
-    prfFingerprint: s.prfFingerprint,
     wrappedPostingDek: sanitizeBlob(s.wrappedPostingDek, `prfSlots[${index}].wrappedPostingDek`, 256),
-    wrappedActiveDek: sanitizeBlob(s.wrappedActiveDek, `prfSlots[${index}].wrappedActiveDek`, 256)
+    ...(hasActive && {
+      activePrfSalt: assertBase64Url(s.activePrfSalt, `prfSlots[${index}].activePrfSalt`, 20, 96),
+      wrappedActiveDek: sanitizeBlob(s.wrappedActiveDek, `prfSlots[${index}].wrappedActiveDek`, 256)
+    })
   }
 }
 
@@ -79,7 +77,7 @@ export function sanitizeVaultRecord(raw: unknown): VaultRecord {
     throw new VaultValidationError('Vault record must be a JSON object.')
   }
   const r = raw as Record<string, unknown>
-  if (r.version !== 1) {
+  if (r.version !== 2) {
     throw new VaultValidationError('Unsupported vault record version.')
   }
   if (typeof r.username !== 'string') {
@@ -106,9 +104,10 @@ export function sanitizeVaultRecord(raw: unknown): VaultRecord {
     throw new VaultValidationError('prfSlots must contain between 1 and 10 passkey slots.')
   }
 
+  const hasActive = r.activeBlob !== undefined
   const seenCreds = new Set<string>()
   const prfSlots = r.prfSlots.map((slot, i) => {
-    const clean = sanitizePrfSlot(slot, i)
+    const clean = sanitizePrfSlot(slot, i, hasActive)
     if (seenCreds.has(clean.credentialId)) {
       throw new VaultValidationError(`Duplicate credentialId in prfSlots: ${clean.credentialId}`)
     }
@@ -118,7 +117,7 @@ export function sanitizeVaultRecord(raw: unknown): VaultRecord {
 
   const now = new Date().toISOString()
   return {
-    version: 1,
+    version: 2,
     username,
     createdAt: typeof r.createdAt === 'string' ? r.createdAt.slice(0, 40) : now,
     updatedAt: now,
@@ -128,7 +127,7 @@ export function sanitizeVaultRecord(raw: unknown): VaultRecord {
       memo: pk.memo as string
     },
     postingBlob: sanitizeBlob(r.postingBlob, 'postingBlob', 2048),
-    activeBlob: sanitizeBlob(r.activeBlob, 'activeBlob', 2048),
+    ...(hasActive && { activeBlob: sanitizeBlob(r.activeBlob, 'activeBlob', 2048) }),
     prfSlots
   }
 }

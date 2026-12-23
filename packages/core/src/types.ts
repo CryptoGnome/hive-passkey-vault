@@ -45,25 +45,28 @@ export interface PrfKeySlot {
   label?: string
   createdAt: string
   transports?: string[]
+  /** PRF input that unlocks the posting and memo keys. */
   prfSalt: string
-  prfFingerprint: string
   wrappedPostingDek: EncryptedBlob
-  wrappedActiveDek: EncryptedBlob
+  /** A different PRF input that unlocks the active key. Absent when the vault does not hold it. */
+  activePrfSalt?: string
+  wrappedActiveDek?: EncryptedBlob
 }
 
 /**
- * Server-stored vault record.
+ * Vault record kept on Hive or in the vault API.
  * Contains ONLY AES-256-GCM ciphertext locked behind WebAuthn PRF secrets plus public metadata.
  * Never contains masterPassword, ownerWif, or password-wrapped blobs.
  */
 export interface VaultRecord {
-  version: 1
+  version: 2
   username: string
   createdAt: string
   updatedAt: string
   publicKeys: HiveVaultPublicKeys
   postingBlob: EncryptedBlob
-  activeBlob: EncryptedBlob
+  /** Absent when the vault holds posting and memo keys only. */
+  activeBlob?: EncryptedBlob
   prfSlots: PrfKeySlot[]
 }
 
@@ -91,9 +94,21 @@ export interface PasskeyRegistrationResult {
   prfEnabledAtCreate: boolean | null
   prfSalt: Uint8Array
   prfOutput: Uint8Array | null
+  activePrfSalt: Uint8Array
+  /** Only set when registration was asked to include the active key. */
+  activePrfOutput: Uint8Array | null
 }
 
 export interface PasskeyAssertionResult {
   credentialId: string
+  /** Secret for the posting and memo keys, when requested. */
   prfOutput: Uint8Array | null
+  /** Secret for the active key, when requested. */
+  activePrfOutput: Uint8Array | null
+}
+
+/** One PRF evaluation of a passkey: the input and the secret it returned. */
+export interface PrfSecret {
+  salt: Uint8Array
+  output: Uint8Array
 }

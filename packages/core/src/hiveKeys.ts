@@ -126,11 +126,15 @@ async function tryNodes<T>(rpcNodes: string[] | undefined, attempt: () => Promis
   throw lastError instanceof Error ? lastError : new Error(String(lastError || 'Hive RPC request failed.'))
 }
 
-/**
- * Reads the posting public keys that can sign for an account on their own.
- * Returns null when the account does not exist; throws when no node answers.
- */
-export async function fetchOnChainPostingKeys(username: string, rpcNodes?: string[]): Promise<string[] | null> {
+export interface HiveAccount {
+  /** Posting public keys that can sign for the account on their own. */
+  postingKeys: string[]
+  /** The account's `json_metadata`, exactly as stored on Hive. */
+  jsonMetadata: string
+}
+
+/** Reads an account from Hive. Returns null when it does not exist; throws when no node answers. */
+export async function fetchHiveAccount(username: string, rpcNodes?: string[]): Promise<HiveAccount | null> {
   const name = normalizeHiveUsername(username)
   return tryNodes(rpcNodes, async () => {
     const res = await call('condenser_api.get_accounts', [[name]])
@@ -143,8 +147,16 @@ export async function fetchOnChainPostingKeys(username: string, rpcNodes?: strin
       key_auths: Array<[string, number]>
       weight_threshold: number
     }
-    return key_auths.filter(([, weight]) => weight >= weight_threshold).map(([key]) => key)
+    return {
+      postingKeys: key_auths.filter(([, weight]) => weight >= weight_threshold).map(([key]) => key),
+      jsonMetadata: account.json_metadata ?? ''
+    }
   })
+}
+
+/** Posting public keys of an account, or null when it does not exist. */
+export async function fetchOnChainPostingKeys(username: string, rpcNodes?: string[]): Promise<string[] | null> {
+  return (await fetchHiveAccount(username, rpcNodes))?.postingKeys ?? null
 }
 
 export async function signAndBroadcastOperations(params: {

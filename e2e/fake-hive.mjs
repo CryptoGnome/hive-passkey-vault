@@ -4,11 +4,14 @@ import { createServer } from 'node:http'
 import { Signature, Transaction } from 'hive-tx'
 
 const accounts = new Map() // username -> { owner, active, posting, memo }
+const metadata = new Map() // username -> json_metadata
 const dropReply = new Set() // usernames whose broadcast node /a accepts and then answers with a 502
 const accepted = [] // { txId, user, role, operations, node }
 
 function signerOf([name, body]) {
   if (name === 'transfer') return { user: body.from, role: 'active' }
+  // Hive asks for the active key as soon as json_metadata is part of the update.
+  if (name === 'account_update2') return { user: body.account, role: body.json_metadata ? 'active' : 'posting' }
   if (body.required_auths?.length) return { user: body.required_auths[0], role: 'active' }
   return { user: body.required_posting_auths?.[0], role: 'posting' }
 }
@@ -19,6 +22,8 @@ function broadcast(tx, node) {
   const key = Signature.from(tx.signatures[0]).getPublicKey(digest).toString()
   if (accounts.get(user)?.[role] !== key) return { error: { message: `missing required ${role} authority` } }
   if (accepted.some(t => t.txId === txId)) return { error: { message: 'Duplicate transaction check failed' } }
+  const [name, body] = tx.operations[0]
+  if (name === 'account_update2' && body.json_metadata) metadata.set(user, body.json_metadata)
   accepted.push({ txId, user, role, operations: tx.operations, node })
   return node === '/a' && dropReply.has(user) ? null : { result: {} }
 }
@@ -30,11 +35,13 @@ function rpc(node, { method, params }) {
     return { result: { head_block_number: block, head_block_id: `000000${block.toString(16)}`.padEnd(40, String(block)) } }
   }
   if (method === 'condenser_api.get_accounts') {
+    // Node /a stands for a node running without the metadata plugin.
+    const nodeHasMetadata = node !== '/a'
     const auth = key => ({ weight_threshold: 1, account_auths: [], key_auths: [[key, 1]] })
     return {
       result: params[0].filter(n => accounts.has(n)).map(name => {
         const k = accounts.get(name)
-        return { name, owner: auth(k.owner), active: auth(k.active), posting: auth(k.posting), memo_key: k.memo }
+        return { name, owner: auth(k.owner), active: auth(k.active), posting: auth(k.posting), memo_key: k.memo, json_metadata: nodeHasMetadata ? (metadata.get(name) ?? '') : '' }
       })
     }
   }
@@ -57,7 +64,14 @@ createServer(async (req, res) => {
   }
   if (req.method === 'OPTIONS') return send(200, {})
   if (url.pathname === '/health') return send(200, { ok: true })
-  if (url.pathname === '/control/account') return send(200, { ok: !!accounts.set(body.username, body.keys) })
+  if (url.pathname === '/control/account') {
+    accounts.set(body.username, body.keys)
+    if (body.jsonMetadata !== undefined) metadata.set(body.username, body.jsonMetadata)
+    return send(200, { ok: true })
+  }
+  if (url.pathname === '/control/metadata') {
+    return send(200, JSON.parse(metadata.get(url.searchParams.get('user')) || '{}'))
+  }
   if (url.pathname === '/control/drop-reply') return send(200, { ok: !!dropReply.add(body.username) })
   if (url.pathname === '/control/accepted') {
     return send(200, accepted.filter(t => t.user === url.searchParams.get('user')))

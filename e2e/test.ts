@@ -13,10 +13,11 @@ export const uniqueName = () => `e2e${Math.random().toString(36).slice(2, 12).pa
 export async function createHiveAccount(
   request: APIRequestContext,
   username: string,
-  masterPassword = generateMasterPassword()
+  masterPassword = generateMasterPassword(),
+  jsonMetadata?: string
 ) {
   const bundle = deriveHiveKeyBundle(username, masterPassword)
-  await request.post(`${urls.hive}/control/account`, { data: { username, keys: bundle.publicKeys } })
+  await request.post(`${urls.hive}/control/account`, { data: { username, keys: bundle.publicKeys, jsonMetadata } })
   return bundle
 }
 
@@ -56,8 +57,8 @@ export async function openVault(app: Page, button: string, options?: { hasPrf?: 
 export const appResult = (app: Page) => app.getByRole('status', { name: 'Result' })
 
 /** Signs a new player up through the example app and returns the popup and the backup phrase. */
-export async function signUp(app: Page, username: string, options?: { hasPrf?: boolean }) {
-  await app.goto('/')
+export async function signUp(app: Page, username: string, { url = '/', ...options }: { url?: string; hasPrf?: boolean } = {}) {
+  await app.goto(url)
   await app.getByLabel('Hive username').fill(username)
   const vault = await openVault(app, 'Sign up', options)
   await vault.getByRole('button', { name: 'Generate Keys & Backup Phrase' }).click()
@@ -69,9 +70,9 @@ export async function signUp(app: Page, username: string, options?: { hasPrf?: b
 }
 
 /** Opens the vault directly, as a returning user recovering an account would. */
-export async function openVaultPage(context: BrowserContext) {
+export async function openVaultPage(context: BrowserContext, url = urls.vault) {
   const vault = await context.newPage()
-  await vault.goto(urls.vault)
+  await vault.goto(url)
   await addPasskeyProvider(vault)
   return vault
 }

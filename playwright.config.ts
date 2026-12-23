@@ -52,7 +52,16 @@ export default defineConfig({
       VITE_HIVE_RPC_NODES: hiveNodes,
       VITE_VAULT_API_URL: urls.api
     }),
-    serveBuilt('apps/vault-ui', 'default-vault', ports.defaultVault, { VITE_ALLOWED_ORIGINS: urls.app }),
-    serveBuilt('examples/basic', 'app', ports.app, { VITE_VAULT_URL: urls.vault })
+    serveBuilt('apps/vault-ui', 'default-vault', ports.defaultVault, {
+      VITE_ALLOWED_ORIGINS: urls.app,
+      VITE_HIVE_RPC_NODES: hiveNodes
+    }),
+    serveBuilt('apps/vault-ui', 'hive-vault', ports.hiveVault, {
+      VITE_ALLOWED_ORIGINS: urls.hiveApp,
+      VITE_ALLOW_ACTIVE_SIGNING: 'true',
+      VITE_HIVE_RPC_NODES: hiveNodes
+    }),
+    serveBuilt('examples/basic', 'app', ports.app, { VITE_VAULT_URL: urls.vault }),
+    serveBuilt('examples/basic', 'hive-app', ports.hiveApp, { VITE_VAULT_URL: urls.hiveVault })
   ]
 })

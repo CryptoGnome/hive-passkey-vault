@@ -71,6 +71,11 @@ export interface SignupResult {
   }
   credentialId: string
   usedPrf: boolean
+  /**
+   * Set when the vault stores its record on Hive: create the account with exactly this `json_metadata`,
+   * or passkey login will not work. It holds encrypted keys and is safe to publish.
+   */
+  jsonMetadata?: string
 }
 
 export interface LoginResult {
