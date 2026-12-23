@@ -56,6 +56,9 @@ class VaultFlowError extends Error {
   }
 }
 
+/** Exported keys leave the screen after this long, in case the user walks away. */
+const EXPORT_VISIBLE_MS = 5 * 60 * 1000
+
 let flowOpen = false
 
 /**
@@ -104,6 +107,29 @@ function el<K extends keyof HTMLElementTagNameMap>(
     node.append(typeof child === 'string' ? document.createTextNode(child) : child)
   }
   return node
+}
+
+/** Finds the vault to open with a passkey. `hint` tells the user what to do when there is none. */
+async function loadPasskeyVault(username: string, hint: string): Promise<VaultRecord> {
+  const record = await storage.getByUsername(username)
+  if (!record || !record.prfSlots.length) {
+    throw new Error(`No passkey vault found for @${username}. ${hint}`)
+  }
+  if (record.version !== 2) {
+    throw new Error('This vault uses an older format. Use Recover / Enroll New Passkey to set it up again.')
+  }
+  return record
+}
+
+function copyButton(label: string, secret: string): HTMLButtonElement {
+  const btn = el('button', { className: 'btn', text: label })
+  btn.onclick = () => {
+    navigator.clipboard.writeText(secret).then(
+      () => (btn.textContent = 'Copied!'),
+      () => (btn.textContent = 'Copy failed: select the text instead')
+    )
+  }
+  return btn
 }
 
 /** Creates a passkey and seals the keys with it. `record` is null when the device has no PRF support. */
@@ -202,7 +228,14 @@ function renderIdleScreen(statusMsg?: string): void {
       .catch(err => renderIdleScreen(`Recovery cancelled/failed: ${err instanceof Error ? err.message : String(err)}`))
   }
 
-  actions.append(signupBtn, loginBtn, recoverBtn)
+  const exportBtn = el('button', { className: 'btn', text: 'Export My Keys' })
+  exportBtn.onclick = () => {
+    void runExportFlow()
+      .then(msg => renderIdleScreen(msg))
+      .catch(err => renderIdleScreen(`Export cancelled/failed: ${err instanceof Error ? err.message : String(err)}`))
+  }
+
+  actions.append(signupBtn, loginBtn, recoverBtn, exportBtn)
 
   if (active) {
     const lockBtn = el('button', { className: 'btn danger', text: 'Lock Session' })
@@ -297,13 +330,7 @@ function renderBackupConfirmation(
   const errorBox = el('div', { className: 'alert error' })
   errorBox.style.display = 'none'
 
-  const copyBtn = el('button', { className: 'btn', text: 'Copy Backup Phrase' })
-  copyBtn.onclick = () => {
-    navigator.clipboard.writeText(bundle.masterPassword).then(
-      () => (copyBtn.textContent = 'Copied!'),
-      () => (copyBtn.textContent = 'Copy failed: select the text instead')
-    )
-  }
+  const copyBtn = copyButton('Copy Backup Phrase', bundle.masterPassword)
 
   const enrollBtn = el('button', { className: 'btn primary', text: 'Save Passkey & Seal Vault' })
   const cancelBtn = el('button', { className: 'btn', text: 'Cancel' })
@@ -400,6 +427,10 @@ function renderBackupConfirmation(
       className: 'alert warn',
       text: 'Write down or save this Hive master password offline. We NEVER store it or your owner key. It works in Hive Keychain and recovers your account if you lose all passkeys.'
     }),
+    el('div', {
+      className: 'alert warn',
+      text: `Your passkey only works on ${window.location.hostname}. If ${config.appName} ever shuts down, this phrase is the only sure way to keep your account.`
+    }),
     el('div', { className: 'mono-box', text: bundle.masterPassword }),
     el('div', { className: 'btn-row' }, [copyBtn]),
     checkInput,
@@ -435,15 +466,10 @@ function runLoginFlow(params: LoginParams): Promise<LoginResult> {
       prfBtn.textContent = 'Waiting for passkey...'
       try {
         const username = normalizeHiveUsername(userInput.value)
-        const record = await storage.getByUsername(username)
-        if (!record || !record.prfSlots.length) {
-          throw new Error(
-            `No passkey vault found for @${username}. If the account is yours, use Recover / Enroll New Passkey.`
-          )
-        }
-        if (record.version !== 2) {
-          throw new Error('This vault uses an older format. Use Recover / Enroll New Passkey to set it up again.')
-        }
+        const record = await loadPasskeyVault(
+          username,
+          'If the account is yours, use Recover / Enroll New Passkey.'
+        )
         const assertion = await authenticateWithPrf({ slots: record.prfSlots })
         if (!assertion.prfOutput) {
           throw new Error('Authenticator returned no PRF output. Use Local Fallback / Master Password instead.')
@@ -682,6 +708,114 @@ function runRecoveryFlow(): Promise<string> {
     )
     renderShell(card)
   })
+}
+
+/**
+ * Shows the keys so the user can move to another wallet. Only started from the vault's own screen: there is
+ * deliberately no app request for it. Always asks for the passkey, even while unlocked.
+ */
+function runExportFlow(): Promise<string> {
+  return openFlow((resolve, reject) => {
+    const card = el('section', { className: 'card' })
+    const userInput = el('input', { className: 'input' })
+    userInput.placeholder = 'Hive username'
+    userInput.value = sessions.get()?.username ?? ''
+
+    const errorBox = el('div', { className: 'alert error' })
+    errorBox.style.display = 'none'
+
+    const showBtn = el('button', { className: 'btn primary', text: 'Show Keys with Passkey' })
+    const cancelBtn = el('button', { className: 'btn', text: 'Cancel' })
+
+    cancelBtn.onclick = () => reject(new VaultFlowError('USER_CANCELLED', 'User cancelled export.'))
+
+    showBtn.onclick = async () => {
+      errorBox.style.display = 'none'
+      showBtn.disabled = true
+      cancelBtn.disabled = true
+      showBtn.textContent = 'Waiting for passkey...'
+      try {
+        const record = await loadPasskeyVault(
+          normalizeHiveUsername(userInput.value),
+          'Keys can only be exported with a passkey. Use your backup phrase in Hive Keychain or another Hive wallet instead.'
+        )
+        const { credentialId, prfOutput, activePrfOutput } = await authenticateWithPrf({
+          slots: record.prfSlots,
+          role: record.activeBlob ? 'both' : 'posting'
+        })
+        if (!prfOutput || (record.activeBlob && !activePrfOutput)) {
+          throw new Error('Authenticator returned no PRF output. Try the device you set the passkey up on.')
+        }
+        const { postingWif, memoWif } = await unsealPostingSecrets({ record, credentialId, prfOutput })
+        const activeWif = activePrfOutput
+          ? (await unsealActiveSecret({ record, credentialId, activePrfOutput })).activeWif
+          : null
+        renderExportedKeys(record.username, { postingWif, activeWif, memoWif }, resolve)
+      } catch (err) {
+        showBtn.disabled = false
+        cancelBtn.disabled = false
+        showBtn.textContent = 'Show Keys with Passkey'
+        errorBox.textContent = err instanceof Error ? err.message : String(err)
+        errorBox.style.display = 'block'
+      }
+    }
+
+    card.append(
+      el('div', { className: 'label', text: 'Export My Keys' }),
+      el('p', {
+        className: 'muted',
+        text: 'Shows your private keys so you can add your account to Hive Keychain or another Hive wallet. Make sure nobody else can see your screen.'
+      }),
+      userInput,
+      errorBox,
+      el('div', { className: 'btn-row' }, [showBtn, cancelBtn])
+    )
+    renderShell(card)
+  })
+}
+
+function renderExportedKeys(
+  username: string,
+  keys: { postingWif: string; activeWif: string | null; memoWif: string },
+  resolve: (message: string) => void
+): void {
+  const hideTimer = setTimeout(() => resolve('Keys hidden after 5 minutes.'), EXPORT_VISIBLE_MS)
+  const doneBtn = el('button', { className: 'btn primary', text: 'Done' })
+  doneBtn.onclick = () => {
+    clearTimeout(hideTimer)
+    resolve('Keys hidden.')
+  }
+
+  const shown: Array<[name: string, use: string, wif: string | null]> = [
+    ['Posting Key', 'play and post', keys.postingWif],
+    ['Active Key', 'move funds', keys.activeWif],
+    ['Memo Key', 'read private messages', keys.memoWif]
+  ]
+  const card = el('section', { className: 'card' }, [
+    el('div', { className: 'label', text: `Private Keys of @${username}` }),
+    el('div', {
+      className: 'alert warn',
+      text: 'Anyone who has these keys can use your account. Never send them to anyone, and only enter them in a wallet you trust.'
+    })
+  ])
+  for (const [name, use, wif] of shown) {
+    if (!wif) continue
+    card.append(
+      el('div', { className: 'label', text: `${name} · ${use}` }),
+      el('div', { className: 'mono-box', text: wif }),
+      el('div', { className: 'btn-row' }, [copyButton(`Copy ${name}`, wif)])
+    )
+  }
+  card.append(
+    el('p', {
+      className: 'muted',
+      text:
+        (keys.activeWif ? '' : 'This vault does not hold your active key, so these keys cannot move funds. ') +
+        'The vault never stores your owner key. Only your backup phrase can restore it, so keep the phrase if you have it.'
+    }),
+    el('div', { className: 'btn-row' }, [doneBtn])
+  )
+  renderShell(card)
 }
 
 function confirmAndSignActiveOp(

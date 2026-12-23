@@ -17,7 +17,7 @@
 ---
 
 - **Zero Custody, Zero Extensions Required:** Users log in with Face ID, Touch ID, Windows Hello, iCloud Keychain, Google Password Manager, or 1Password — no browser extension needed up front.
-- **Real Hive Accounts, Zero Lock-In:** Standard `P5...` Hive master passwords and `PrivateKey.fromLogin` key derivation. Every player can export or recover into Hive Keychain, Peak Vault, or any Hive wallet at any time.
+- **Real Hive Accounts, Zero Lock-In:** Standard `P5...` Hive master passwords and `PrivateKey.fromLogin` key derivation. Every player can recover into Hive Keychain, Peak Vault, or any Hive wallet with that password, or use **Export My Keys** in the vault to take out the posting, memo and active keys it holds.
 - **Split Posting & Active Security:** Posting keys unlock into vault RAM for smooth gameplay; active keys are stored only if you turn active signing on, in a separate encrypted blob with its own passkey secret. They are never cached, and every transaction needs a visible confirmation screen + fresh passkey tap. Devices without passkey PRF can only sign posting operations.
 - **Drop-In Zero-Dependency Client:** `@hive-passkey-vault/client` has **0 runtime dependencies** and talks to your isolated vault origin (`vault.yourapp.com`) over strict origin-verified `postMessage`.
 
