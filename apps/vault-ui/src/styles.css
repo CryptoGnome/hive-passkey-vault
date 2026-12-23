@@ -111,6 +111,36 @@ body {
   overflow: auto;
 }
 
+.actions {
+  margin: 0;
+  padding-left: 1.4em;
+  overflow-wrap: anywhere;
+}
+
+.actions:has(> :only-child) {
+  padding-left: 0;
+  list-style: none;
+}
+
+.actions li + li {
+  margin-top: 8px;
+}
+
+.memo {
+  max-height: 120px;
+  overflow: auto;
+}
+
+details summary {
+  cursor: pointer;
+  font-size: 0.86rem;
+  color: var(--dim);
+}
+
+details .mono-box {
+  margin-top: 8px;
+}
+
 .btn-row {
   display: flex;
   flex-wrap: wrap;

@@ -155,7 +155,7 @@ test.describe('active-key transactions', () => {
     const { vault } = await signUp(page, user)
 
     const small = call(page, 'broadcastOperations', transferFrom(user, '1.000 HIVE'))
-    await expect(vault.getByText('1.000 HIVE')).toBeVisible()
+    await expect(vault.getByText('Send 1.000 HIVE to @null')).toBeVisible()
     const big = call(page, 'broadcastOperations', transferFrom(user, '999.000 HIVE'))
     await expect.soft(vault.getByText('999.000 HIVE')).toHaveCount(0)
     await vault.getByRole('button', { name: 'Approve with Passkey (Active Key)' }).click()

@@ -36,6 +36,7 @@ import {
   type VaultRecord
 } from '@hive-passkey-vault/core'
 import { isAllowedParentOrigin, loadVaultConfig } from './config.js'
+import { describeOperation, operationName, visibleText } from './describe.js'
 import { VaultSessionManager } from './session.js'
 import { createVaultStorage } from './storage.js'
 
@@ -895,14 +896,39 @@ function confirmAndSignActiveOp(
       }
     }
 
+    const described = params.operations.map(op => describeOperation(op, normalizeHiveUsername(params.username)))
+    const actions = el(
+      'ol',
+      { className: 'actions' },
+      described.map((action, i) =>
+        action
+          ? el('li', {}, [
+              el('strong', { text: action.text }),
+              ...(action.memo ? [el('div', { className: 'memo', text: `Memo: ${visibleText(action.memo)}` })] : [])
+            ])
+          : el('li', {
+              text: `The vault does not know this action (${operationName(params.operations[i])}). Only approve it if you understand the full transaction below.`
+            })
+      )
+    )
+    actions.setAttribute('aria-label', 'What you are approving')
+    const full = el('details', {}, [
+      el('summary', { text: 'Show the full transaction' }),
+      el('div', { className: 'mono-box', text: JSON.stringify(params.operations, null, 2).split('\n').map(visibleText).join('\n') })
+    ])
+    full.open = described.includes(null)
+
     card.append(
       el('div', { className: 'label', text: 'Active Key Approval Required' }),
       el('div', {
         className: 'alert warn',
         text: `${origin} is requesting an ACTIVE-key Hive transaction for @${params.username}. Review carefully before tapping your passkey.`
       }),
-      ...(params.displaySummary ? [el('p', { text: `Description from the app (not verified): ${params.displaySummary}` })] : []),
-      el('div', { className: 'mono-box', text: JSON.stringify(params.operations, null, 2) }),
+      actions,
+      ...(params.displaySummary
+        ? [el('p', { className: 'muted', text: `Description from the app (not verified): ${visibleText(params.displaySummary)}` })]
+        : []),
+      full,
       errorBox,
       el('div', { className: 'btn-row' }, [approveBtn, rejectBtn])
     )
